@@ -19,6 +19,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 PLUGIN_SLUG="quran-verse"
 PLUGIN_ID="hamzzaqureshi/quran-verse"
 LOCAL_SOURCE="${HOME}/.local/share/noctalia/sources/local-plugins"
+TARGET_DIR="${LOCAL_SOURCE}/${PLUGIN_SLUG}"
 
 # 1. Setup local catalog directory
 mkdir -p "${LOCAL_SOURCE}"
@@ -35,9 +36,20 @@ plugin_api = 24
 tags = ["desktop", "language", "time", "utility"]
 EOF
 
-# 2. Symlink plugin repository
-ln -sfn "${SCRIPT_DIR}" "${LOCAL_SOURCE}/${PLUGIN_SLUG}"
-echo -e "${GREEN}✓${RESET} Linked plugin into catalog: ${CYAN}${LOCAL_SOURCE}/${PLUGIN_SLUG}${RESET}"
+# 2. Install plugin files into the catalog
+if [ "${SCRIPT_DIR}" = "${TARGET_DIR}" ]; then
+    echo -e "${GREEN}✓${RESET} Repository already installed at: ${CYAN}${TARGET_DIR}${RESET}"
+else
+    # If a broken symlink or old directory exists, clear it
+    if [ -L "${TARGET_DIR}" ] || [ -d "${TARGET_DIR}" ]; then
+        rm -rf "${TARGET_DIR}"
+    fi
+
+    # Copy files directly so the installation is permanent and self-contained
+    mkdir -p "${TARGET_DIR}"
+    cp -r "${SCRIPT_DIR}"/. "${TARGET_DIR}/"
+    echo -e "${GREEN}✓${RESET} Installed plugin into catalog: ${CYAN}${TARGET_DIR}${RESET}"
+fi
 
 # 3. Register source in Noctalia if missing
 if ! noctalia msg plugins source list 2>/dev/null | grep -q "local-plugins"; then

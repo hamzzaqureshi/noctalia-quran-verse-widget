@@ -16,9 +16,9 @@ if command -v noctalia &>/dev/null; then
     echo -e "${GREEN}✓${RESET} Plugin disabled."
 fi
 
-if [[ -L "${LOCAL_SOURCE}/${PLUGIN_SLUG}" ]]; then
-    rm -f "${LOCAL_SOURCE}/${PLUGIN_SLUG}"
-    echo -e "${GREEN}✓${RESET} Removed catalog symlink."
+if [[ -L "${LOCAL_SOURCE}/${PLUGIN_SLUG}" ]] || [[ -d "${LOCAL_SOURCE}/${PLUGIN_SLUG}" ]]; then
+    rm -rf "${LOCAL_SOURCE}/${PLUGIN_SLUG}"
+    echo -e "${GREEN}✓${RESET} Removed plugin from catalog."
 fi
 
 if [[ -d "${LOCAL_SOURCE}" ]]; then

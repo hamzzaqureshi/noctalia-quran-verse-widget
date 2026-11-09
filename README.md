@@ -1,6 +1,6 @@
 # Noctalia Quran Verse Widget
 
-> A deterministic daily Quran verse widget for the Noctalia desktop shell with English Hilali-Khan translation, offline persistence, and random ayah exploration.
+A daily Quran verse desktop widget for the [Noctalia](https://noctalia.dev) Wayland desktop shell, featuring the English Hilali-Khan translation, local offline caching, and random verse exploration.
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 [![Noctalia API](https://img.shields.io/badge/Noctalia%20API-v24-emerald.svg)](plugin.toml)
@@ -9,30 +9,11 @@
 
 ---
 
-## Table of Contents
-
-- [Overview](#overview)
-- [Key Features](#key-features)
-- [Desktop Showcase](#desktop-showcase)
-- [Usage](#usage)
-- [Installation](#installation)
-  - [Prerequisites](#prerequisites)
-  - [Quickstart](#quickstart-automatic-installation)
-  - [Manual Installation](#manual-installation)
-- [Technical Architecture](#technical-architecture)
-  - [Prefetch Pool & Caching Flow](#prefetch-pool--caching-flow)
-  - [Directory Structure](#directory-structure)
-- [Validation and Testing](#validation-and-testing)
-- [Uninstallation](#uninstallation)
-- [License](#license)
-
----
-
 ## Overview
 
-Noctalia Quran Verse Widget is a native desktop widget for the Noctalia Wayland shell. It provides an uninterrupted spiritual anchor on Linux desktops by presenting a daily verse from the Quran paired with the authoritative English translation by Muhammad Taqi-ud-Din al-Hilali and Muhammad Muhsin Khan.
+Noctalia Quran Verse displays a scheduled daily verse from the Quran paired with the English translation by Dr. Muhammad Taqi-ud-Din al-Hilali and Dr. Muhammad Muhsin Khan directly on your Linux desktop.
 
-The widget renders inside a fixed 420x260 card, updates smoothly at midnight, retains full offline capability through local state caching and bundled fallbacks, and provides instant clipboard formatting for research and sharing.
+The widget runs inside a fixed 420×260 card, updates at midnight, falls back to local storage when you are offline, and provides one-click citation exports for sharing and research.
 
 ![Noctalia Quran Verse Desktop Widget Preview](assets/preview.png)
 
@@ -40,38 +21,35 @@ The widget renders inside a fixed 420x260 card, updates smoothly at midnight, re
 
 ## Key Features
 
-- **Authoritative Translation**: Exclusively presents the scholarly Hilali-Khan translation sourced directly from Quran.com API (resource ID 203) with automatic secondary failover to QuranEnc.
-- **Deterministic Calendar Sequence**: Maps every day of the calendar year to a distinct ayah across all 6,236 verses of the Quran, ensuring synchronized daily reading.
-- **Instant Random Exploration**: Explore any verse across all 114 Surahs with 0ms perceived latency powered by a background prefetch pool, featuring a persistent "Back to Today" button to restore the daily sequence.
-- **Offline-First Resilience**: Writes retrieved verses to local storage (`verse.json`) and bundles an in-memory seed verse (Surah Al-Fatihah 1:1) to guarantee immediate display even on fresh, offline cold starts.
-- **BiDi-Safe Typography**: Sanitizes surrounding quotes, footnote superscripts, and parenthetical Arabic honorific calligraphy (`صلى الله عليه وسلم`) to ensure bidirectional rendering stability.
-- **Fixed Layout Preservation**: Contains a responsive Luau scroll view that preserves the widget boundary (420x260 px) when displaying long passages like Ayat al-Dayn (2:282).
-- **Consolidated Single-Row Footer**: Status attribution and dedicated controls share a clean, uncollided single horizontal row with zero layout clipping.
-- **One-Click Share Citations**: Export clean plain text, formatted quote citations (`"..." Surah Sad 38:88 · Hilali-Khan`), or direct web references to the system clipboard.
-- **Resource Efficient**: Operates on a dynamic event loop (30-second idle polling, 1.5-second transient banner decay) maintaining near-zero CPU and memory usage.
+- **Hilali-Khan Translation**: Reads translation data directly from the Quran.com API (resource ID 203) with failover to QuranEnc.
+- **Synchronized Calendar Sequence**: Maps each day of the year to a distinct ayah across all 6,236 verses of the Quran.
+- **Instant Random Ayah**: Pick random verses from all 114 Surahs with an in-memory prefetch queue, plus a "Back to Today" button to return to the daily schedule.
+- **Offline Caching**: Caches retrieved verses to local disk (`verse.json`) and includes an in-memory fallback (Surah Al-Fatihah 1:1) for offline first runs.
+- **Typography Sanitization**: Strips HTML tags, footnote superscripts, and misplaced quotation marks while preserving Arabic honorific calligraphy (`صلى الله عليه وسلم`).
+- **Fixed Boundary Layout**: Uses a Luau scroll area that stays strictly within 420×260 px even for long passages such as Ayat al-Dayn (2:282).
+- **Clipboard Citations**: Copy cleanly formatted quotes (`"..." — Surah Sad 38:88 · Hilali-Khan`) or direct Quran.com links.
+- **Low Footprint**: Uses a 30-second idle poll interval with minimal CPU and memory usage.
 
 ---
 
 ## Desktop Showcase
 
-The widget integrates into Noctalia's native design system, supporting both dark and light system palettes:
+The widget matches Noctalia's native visual styling across dark and light palettes:
 
 ![Desktop Screenshot](assets/desktop.png)
 
 ---
 
-## Usage
+## Controls
 
-Interactive controls available on the widget interface:
-
-| Control | Action | Target / Result |
+| Control | Action | Result |
 | :--- | :--- | :--- |
-| **Verse Body** | Click text area | Copies verse quotation with Surah name and Ayah reference |
-| **Copy Icon** | Click | Copies verse quotation with Surah name and Ayah reference |
-| **Share Icon** | Click | Copies formatted quotation with Surah name, Ayah reference, translation credit, and web link |
-| **Refresh Icon** | Click | Switches instantly to a random verse across all 114 Surahs (0ms response) |
-| **Back to Today** | Click | Exits random mode and immediately restores today's scheduled verse |
-| **Open Button** | Click | Launches the verse directly in your default browser via `xdg-open` |
+| **Verse Body** | Click text | Copies verse text with Surah name and Ayah reference |
+| **Copy Icon** | Click button | Copies verse text with Surah name and Ayah reference |
+| **Share Icon** | Click button | Copies formatted quote with Surah name, Ayah, translation credit, and web URL |
+| **Refresh Icon** | Click button | Displays a random verse immediately from the prefetch pool |
+| **Back to Today** | Click button | Returns to the scheduled daily verse |
+| **Open Button** | Click button | Opens the verse in your default browser via `xdg-open` |
 
 ---
 
@@ -79,13 +57,13 @@ Interactive controls available on the widget interface:
 
 ### Prerequisites
 
-- **Noctalia** (version 5.0.0 or higher)
-- **Linux Wayland Compositor** (Niri, Hyprland, Sway, River, or DWL)
-- **xdg-open** (optional, required for the "Open" in browser button)
+- [Noctalia](https://noctalia.dev) (version 5.0.0 or higher)
+- A Wayland compositor supported by Noctalia (Niri, Hyprland, Sway, River, or DWL)
+- `xdg-open` (optional, used by the "Open" in browser button)
 
-### Quickstart (Automatic Installation)
+### Automatic Installation
 
-Clone the repository and run the automated installer:
+Clone the repository and run the installer:
 
 ```bash
 git clone https://github.com/hamzzaqureshi/noctalia-quran-verse-widget.git
@@ -93,18 +71,23 @@ cd noctalia-quran-verse-widget
 ./install.sh -y
 ```
 
-The script links the widget into Noctalia's local catalog, registers the source, enables the plugin, and launches Noctalia's interactive layout editor.
+The script copies the widget files into Noctalia's official local plugins source directory (`~/.local/share/noctalia/sources/local-plugins/quran-verse`), registers the catalog entry, enables the plugin, and opens the layout editor.
 
 ### Manual Installation
 
-If you prefer configuring Noctalia manually:
+If you prefer installing manually without running the install script:
 
-1. Create the local plugins catalog directory:
+1. Create Noctalia's local plugins directory:
    ```bash
-   mkdir -p ~/.local/share/noctalia/sources/local-plugins
+   mkdir -p ~/.local/share/noctalia/sources/local-plugins/quran-verse
    ```
 
-2. Register the catalog manifest in `~/.local/share/noctalia/sources/local-plugins/catalog.toml`:
+2. Copy this repository into that directory:
+   ```bash
+   cp -r . ~/.local/share/noctalia/sources/local-plugins/quran-verse/
+   ```
+
+3. Register the plugin entry in `~/.local/share/noctalia/sources/local-plugins/catalog.toml`:
    ```toml
    [[plugin]]
    id = "hamzzaqureshi/quran-verse"
@@ -118,12 +101,7 @@ If you prefer configuring Noctalia manually:
    tags = ["desktop", "language", "time", "utility"]
    ```
 
-3. Symlink this repository into the catalog:
-   ```bash
-   ln -sfn "$(pwd)" ~/.local/share/noctalia/sources/local-plugins/quran-verse
-   ```
-
-4. Register the source and enable the widget in Noctalia:
+4. Register the source and enable the widget:
    ```bash
    noctalia msg plugins source add local-plugins path ~/.local/share/noctalia/sources/local-plugins
    noctalia msg plugins enable hamzzaqureshi/quran-verse
@@ -138,7 +116,7 @@ If you prefer configuring Noctalia manually:
 
 ## Technical Architecture
 
-The widget executes inside Noctalia's sandboxed Luau runtime. Network queries execute asynchronously with automatic primary and secondary API failover:
+The widget runs inside Noctalia's Luau runtime. Network queries execute asynchronously with automatic primary and secondary API failover:
 
 ```mermaid
 flowchart TD
@@ -157,44 +135,37 @@ flowchart TD
     L --> M[Refill 2-Slot Prefetch Pool]
 ```
 
-### Prefetch Pool & Caching Flow
-
-1. **Background Prefetch**: An in-memory queue maintains up to 2 pre-fetched random verses. Clicking the refresh icon consumes the queue immediately for a 0ms transition, then asynchronously refills the pool.
-2. **Offline Fallback**: If network is disconnected on first run, the widget initializes with Surah Al-Fatihah 1:1, avoiding empty states or error crashes.
-3. **Collision-Proof Geometry**: The footer row distributes available width deterministically, ensuring that action buttons and status strings never overlap.
-
 ### Directory Structure
 
 ```text
 noctalia-quran-verse-widget/
-├── .gitignore             # Ignores runtime cache and development type files
+├── .gitignore             # Git ignore patterns
 ├── .luaurc                # Luau type checker configuration
 ├── LICENSE                # MIT License
 ├── README.md              # Project documentation
 ├── assets/
-│   ├── desktop.png        # Full-screen desktop context screenshot (1920x1080)
-│   └── preview.png        # Cropped high-resolution widget interface preview (740x480)
-├── install.sh             # One-step automated installer
-├── main.luau              # Primary widget logic and reactive UI implementation
+│   ├── desktop.png        # Desktop context preview
+│   └── preview.png        # Widget preview screenshot
+├── install.sh             # Automated installer
+├── main.luau              # Widget UI and lifecycle implementation
 ├── plugin.toml            # Noctalia plugin manifest
 ├── tests/
-│   └── test_edge_cases.lua # Edge case unit test suite
-├── thumbnail.webp         # Official 960x540 catalog presentation card
-└── uninstall.sh           # Clean removal and unregistration script
+│   └── test_edge_cases.lua # Edge-case unit test suite
+├── thumbnail.webp         # Catalog presentation card
+└── uninstall.sh           # Clean uninstallation script
 ```
 
 ---
 
-## Validation and Testing
+## Verification and Testing
 
-To verify manifest conformance, type definitions, and catalog metadata against Noctalia's official rules:
+Lint the manifest and check Luau definitions:
 
 ```bash
 noctalia plugins lint .
 ```
 
 Expected output:
-
 ```text
 hamzzaqureshi/quran-verse
   ok
@@ -202,14 +173,13 @@ hamzzaqureshi/quran-verse
 0 errors, 0 warnings
 ```
 
-To run the offline translation and typography unit tests:
+Run the unit tests:
 
 ```bash
 lua tests/test_edge_cases.lua
 ```
 
 Expected output:
-
 ```text
 Test 1: Normal translation
   Pass: In the Name of Allah, the Most Beneficent, the Most Merciful.
@@ -217,6 +187,12 @@ Test 2: Surah Al-Mu'minun 23:72 with Arabic calligraphy
   Pass: Length 181 chars
 Test 3: Footnotes and tags
   Pass: Some verse texttest.
+Test 4: Citation formatting without Surah prefix
+  Pass: Surah Sad 38:88
+Test 5: Citation formatting with existing Surah prefix
+  Pass: Surah Al-Baqarah 2:255
+Test 6: Copy formatted output verification
+  Pass: Copy formatted output contains Surah name and verse number
 All edge case unit tests PASSED
 ```
 
@@ -224,13 +200,13 @@ All edge case unit tests PASSED
 
 ## Uninstallation
 
-To cleanly unregister and remove the widget:
+To cleanly remove the widget from Noctalia:
 
 ```bash
 ./uninstall.sh
 ```
 
-This disables the plugin, removes the catalog symlink, and purges the empty local source definition.
+This disables the plugin, removes the files from `~/.local/share/noctalia/sources/local-plugins/quran-verse`, and removes the source registration if no other local plugins remain.
 
 ---
 
@@ -238,4 +214,4 @@ This disables the plugin, removes the catalog symlink, and purges the empty loca
 
 This project is licensed under the [MIT License](LICENSE).
 
-Scripture text and translations remain the intellectual property of their respective publishers. English translation by Dr. Muhammad Taqi-ud-Din al-Hilali and Dr. Muhammad Muhsin Khan. APIs provided courtesy of [Quran.com](https://quran.com) and [QuranEnc.com](https://quranenc.com).
+Scripture text and translations remain the property of their respective publishers. English translation by Dr. Muhammad Taqi-ud-Din al-Hilali and Dr. Muhammad Muhsin Khan. APIs provided courtesy of [Quran.com](https://quran.com) and [QuranEnc.com](https://quranenc.com).
