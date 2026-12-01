@@ -155,8 +155,20 @@ M.QUICK_PICKS = {
 
 function M.trim(s)
     if s == nil then return "" end
-    local trimmed = tostring(s):gsub("^%s+", ""):gsub("%s+$", "")
-    return trimmed
+    local str = tostring(s)
+    local b, e = 1, #str
+    while b <= e do
+        local c = string.byte(str, b)
+        if c ~= 32 and c ~= 9 and c ~= 10 and c ~= 13 then break end
+        b = b + 1
+    end
+    while e >= b do
+        local c = string.byte(str, e)
+        if c ~= 32 and c ~= 9 and c ~= 10 and c ~= 13 then break end
+        e = e - 1
+    end
+    if b > e then return "" end
+    return str:sub(b, e)
 end
 
 function M.urlEncode(str)
@@ -170,16 +182,58 @@ function M.urlEncode(str)
     return s
 end
 
+local function stripOuterQuotesFast(s)
+    -- Strip leading ASCII/UTF-8 curly quotes
+    local changed = true
+    while changed and #s > 0 do
+        changed = false
+        local b = string.byte(s, 1)
+        if b == 34 or b == 39 then -- " or '
+            s = s:sub(2)
+            changed = true
+        elseif #s >= 3 and s:sub(1, 3) == "\226\128\156" or (#s >= 3 and s:sub(1, 3) == "\226\128\157") then
+            s = s:sub(4)
+            changed = true
+        end
+    end
+    -- Strip trailing ASCII/UTF-8 curly quotes (and quote before final period)
+    changed = true
+    while changed and #s > 0 do
+        changed = false
+        local len = #s
+        local last = string.byte(s, len)
+        if last == 34 or last == 39 then
+            s = s:sub(1, len - 1)
+            changed = true
+        elseif len >= 3 and (s:sub(len - 2, len) == "\226\128\156" or s:sub(len - 2, len) == "\226\128\157") then
+            s = s:sub(1, len - 3)
+            changed = true
+        elseif last == 46 and len >= 2 then -- ends with '.'
+            local prev = string.byte(s, len - 1)
+            if prev == 34 or prev == 39 then
+                s = s:sub(1, len - 2) .. "."
+                changed = true
+            elseif len >= 4 and (s:sub(len - 3, len - 1) == "\226\128\156" or s:sub(len - 3, len - 1) == "\226\128\157") then
+                s = s:sub(1, len - 4) .. "."
+                changed = true
+            end
+        end
+    end
+    return s
+end
+
 function M.cleanTranslation(text)
     if text == nil then return "" end
-    local s = tostring(text):gsub("<sup[^>]*>.-</sup>", ""):gsub("<[^>]+>", "")
-    s = s:gsub("^%d+%.%s*", ""):gsub("%s+", " ")
-    s = s:gsub("^%s+", ""):gsub("%s+$", "")
-    -- Strip existing surrounding quotes to prevent double-quote artifacts
-    s = s:gsub('^["\'“”]+', ""):gsub('["\'“”]+$', "")
-    s = s:gsub('["\'“”]%.$', ".")
-    local cleaned = s:gsub("^%s+", ""):gsub("%s+$", "")
-    return cleaned
+    local s = tostring(text)
+    if s:find("<", 1, true) ~= nil then
+        s = s:gsub("<sup[^>]*>.-</sup>", ""):gsub("<[^>]+>", "")
+    end
+    s = s:gsub("^%d+%.%s*", "")
+    if s:find("%s%s") ~= nil or s:find("[\t\r\n]") ~= nil then
+        s = s:gsub("%s+", " ")
+    end
+    s = M.trim(stripOuterQuotesFast(M.trim(s)))
+    return s
 end
 
 function M.highlightSearchSnippet(text)
@@ -679,7 +733,7 @@ function M.historyForward(hist)
     return hist.items[hist.index]
 end
 
-local function sanitizePersistedVerse(v)
+local function sanitizePersistedVerse(v, skipClean)
     if type(v) ~= "table" then return nil end
     local sNum = tonumber(v.surahNumber)
     local aNum = tonumber(v.number)
@@ -687,11 +741,26 @@ local function sanitizePersistedVerse(v)
     local maxAyah = M.SURAH_VERSE_COUNTS[sNum] or 1
     if aNum < 1 or aNum > maxAyah then return nil end
     local eNum = tonumber(v.endNumber)
-    local txt = v.text or ""
+    local txt = tostring(v.text or "")
     if eNum ~= nil and (eNum <= aNum or eNum > maxAyah) then
         eNum = nil
     elseif eNum ~= nil then
-        txt = tostring(txt):gsub(" %((%d+)%) ", "\n(%1) ")
+        txt = txt:gsub(" %((%d+)%) ", "\n(%1) ")
+    end
+    if skipClean then
+        local surahName = M.SURAH_NAMES[sNum] or ("Surah " .. tostring(sNum))
+        local obj = {
+            surah = surahName,
+            surahNumber = sNum,
+            number = aNum,
+            text = txt,
+            author = "Hilali-Khan",
+            url = (eNum ~= nil)
+                and string.format("https://quran.com/%d:%d-%d", sNum, aNum, eNum)
+                or string.format("https://quran.com/%d:%d", sNum, aNum),
+        }
+        if eNum ~= nil then obj.endNumber = eNum end
+        return obj
     end
     return M.buildVerseObject(sNum, aNum, txt, eNum)
 end
@@ -737,7 +806,7 @@ function M.exportRecent(list)
     local out = {}
     if type(list) ~= "table" then return out end
     for _, raw in ipairs(list) do
-        local v = sanitizePersistedVerse(raw)
+        local v = sanitizePersistedVerse(raw, true)
         if v ~= nil then
             table.insert(out, v)
         end
@@ -771,7 +840,7 @@ function M.exportVerseCache(cacheMap, orderList, maxItems)
     local seen = {}
     if type(orderList) == "table" then
         for _, key in ipairs(orderList) do
-            local v = sanitizePersistedVerse(cacheMap[key])
+            local v = sanitizePersistedVerse(cacheMap[key], true)
             if v ~= nil and not seen[key] then
                 seen[key] = true
                 table.insert(out, v)
@@ -781,7 +850,7 @@ function M.exportVerseCache(cacheMap, orderList, maxItems)
     end
     for key, raw in pairs(cacheMap) do
         if not seen[key] then
-            local v = sanitizePersistedVerse(raw)
+            local v = sanitizePersistedVerse(raw, true)
             if v ~= nil then
                 seen[key] = true
                 table.insert(out, v)
@@ -798,7 +867,7 @@ function M.importVerseCache(rawList, maxItems)
     if type(rawList) ~= "table" then return cacheMap, orderList end
     local cap = maxItems or 250
     for _, raw in ipairs(rawList) do
-        local v = sanitizePersistedVerse(raw)
+        local v = sanitizePersistedVerse(raw, true)
         if v ~= nil then
             local key = tostring(v.surahNumber) .. ":" .. tostring(v.number)
             if cacheMap[key] == nil then

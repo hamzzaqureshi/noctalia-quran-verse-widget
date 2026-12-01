@@ -43,6 +43,7 @@ local chapterCache = {}
 local verseCache = {}
 local verseCacheOrder = {}
 local verseCacheLoaded = false
+local verseCacheDirty = false
 local verseCacheFile = nil
 local inFlightFetches = {}
 local hoveredCardKey = nil
@@ -94,6 +95,7 @@ end
 
 local function saveVerseCache()
     verseCacheFile = ensureDataPath(verseCacheFile, "verse_cache.json")
+    verseCacheDirty = false
     writeJsonFile(verseCacheFile, { verses = Core.exportVerseCache(verseCache, verseCacheOrder, MAX_VERSE_CACHE) })
 end
 
@@ -102,6 +104,7 @@ local function cacheVerse(v, persist)
     if v.hasTranslation == false or tostring(v.text or "") == "" then return end
     local key = verseKey(v.surahNumber, v.number, v.endNumber)
     verseCache[key] = v
+    verseCacheDirty = true
     for i = #verseCacheOrder, 1, -1 do
         if verseCacheOrder[i] == key then
             table.remove(verseCacheOrder, i)
@@ -232,8 +235,6 @@ end
 
 local function publishSelectedVerse(verseObj)
     if verseObj == nil then return end
-    cacheVerse(verseObj, true)
-    recordRecentVerse(verseObj)
 
     local ms = nowMs()
     selectSeq = (ms <= selectSeq) and (selectSeq + 1) or ms
@@ -248,6 +249,9 @@ local function publishSelectedVerse(verseObj)
         end
     end
     panel.close()
+
+    cacheVerse(verseObj, true)
+    recordRecentVerse(verseObj)
 end
 
 local function tryBuildCachedRange(surah, startAyah, endAyah)
@@ -305,7 +309,7 @@ local function ensureVerseFetch(surah, ayah, endAyah, callback)
                     cacheVerse(item, false)
                 end
                 if combined ~= nil then
-                    cacheVerse(combined, true)
+                    cacheVerse(combined, false)
                 end
             end
             if pending ~= nil then
@@ -319,7 +323,7 @@ local function ensureVerseFetch(surah, ayah, endAyah, callback)
             local pending = inFlightFetches[key]
             inFlightFetches[key] = nil
             if verseData ~= nil then
-                cacheVerse(verseData, true)
+                cacheVerse(verseData, false)
             end
             if pending ~= nil then
                 for _, fn in ipairs(pending) do
@@ -411,7 +415,6 @@ local function runTextSearch(rawText, page)
             for _, v in ipairs(data.results or {}) do
                 cacheVerse(v, false)
             end
-            saveVerseCache()
             searchData = data
             searchError = nil
         else
@@ -467,7 +470,6 @@ local function loadChapterPage(surahNum, surahName, ayahCount, page)
             for _, v in ipairs(data.results or {}) do
                 cacheVerse(v, false)
             end
-            saveVerseCache()
             chapterCache[cacheKey] = data
             chapterData = data
             chapterError = nil
@@ -1209,6 +1211,9 @@ end
 function onClose()
     hoveredCardKey = nil
     cancelDebounce()
+    if verseCacheDirty then
+        saveVerseCache()
+    end
 end
 
 function onFrameTick()
