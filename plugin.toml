@@ -12,3 +12,14 @@ description = "Daily Quran verse desktop widget with English Hilali-Khan transla
 [[desktop_widget]]
 id = "quran-verse"
 entry = "main.luau"
+
+[[panel]]
+id = "search"
+name = "Quran Search"
+icon = "search"
+entry = "search_panel.luau"
+width = 500
+height = 480
+placement = "floating"
+keyboard_focus = "exclusive"
+dismiss_on_outside_click = true
