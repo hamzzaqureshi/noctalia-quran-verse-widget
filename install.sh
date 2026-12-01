@@ -16,36 +16,70 @@ if ! command -v noctalia &>/dev/null; then
 fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+MANIFEST="${SCRIPT_DIR}/plugin.toml"
+if [ ! -f "${MANIFEST}" ]; then
+    echo -e "${RED}[ERROR] Missing plugin.toml in ${SCRIPT_DIR}.${RESET}" >&2
+    exit 1
+fi
+
+toml_val() {
+    local key="$1"
+    awk -F' *= *' -v k="$key" '
+        /^\[/ { exit }
+        $1 == k {
+            val = $2
+            sub(/^"/, "", val); sub(/"$/, "", val)
+            print val
+            exit
+        }
+    ' "${MANIFEST}"
+}
+
+toml_raw() {
+    local key="$1"
+    awk -F' *= *' -v k="$key" '
+        /^\[/ { exit }
+        $1 == k { print $2; exit }
+    ' "${MANIFEST}"
+}
+
 PLUGIN_SLUG="quran-verse"
-PLUGIN_ID="hamzzaqureshi/quran-verse"
+PLUGIN_ID="$(toml_val id)"
+PLUGIN_NAME="$(toml_val name)"
+PLUGIN_VERSION="$(toml_val version)"
+PLUGIN_AUTHOR="${PLUGIN_ID%%/*}"
+PLUGIN_LICENSE="$(toml_val license)"
+PLUGIN_ICON="$(toml_val icon)"
+PLUGIN_DESC="$(toml_val description)"
+PLUGIN_API="$(toml_raw plugin_api)"
+PLUGIN_TAGS="$(toml_raw tags)"
+
 LOCAL_SOURCE="${HOME}/.local/share/noctalia/sources/local-plugins"
 TARGET_DIR="${LOCAL_SOURCE}/${PLUGIN_SLUG}"
 
-# 1. Setup local catalog directory
+# 1. Setup local catalog directory from plugin.toml metadata
 mkdir -p "${LOCAL_SOURCE}"
-cat << 'EOF' > "${LOCAL_SOURCE}/catalog.toml"
+cat << EOF > "${LOCAL_SOURCE}/catalog.toml"
 [[plugin]]
-id = "hamzzaqureshi/quran-verse"
-name = "Quran Verse"
-version = "1.0.0"
-author = "hamzzaqureshi"
-license = "MIT"
-icon = "book"
-description = "Daily Quran verse desktop widget with English Hilali-Khan translation and random verse exploration for Noctalia."
-plugin_api = 24
-tags = ["desktop", "language", "time", "utility"]
+id = "${PLUGIN_ID}"
+name = "${PLUGIN_NAME}"
+version = "${PLUGIN_VERSION}"
+author = "${PLUGIN_AUTHOR}"
+license = "${PLUGIN_LICENSE}"
+icon = "${PLUGIN_ICON}"
+description = "${PLUGIN_DESC}"
+plugin_api = ${PLUGIN_API}
+tags = ${PLUGIN_TAGS}
 EOF
 
 # 2. Install plugin files into the catalog
 if [ "${SCRIPT_DIR}" = "${TARGET_DIR}" ]; then
     echo -e "${GREEN}✓${RESET} Repository already installed at: ${CYAN}${TARGET_DIR}${RESET}"
 else
-    # If a broken symlink or old directory exists, clear it
     if [ -L "${TARGET_DIR}" ] || [ -d "${TARGET_DIR}" ]; then
         rm -rf "${TARGET_DIR}"
     fi
 
-    # Copy files directly so the installation is permanent and self-contained
     mkdir -p "${TARGET_DIR}"
     cp -r "${SCRIPT_DIR}"/. "${TARGET_DIR}/"
     echo -e "${GREEN}✓${RESET} Installed plugin into catalog: ${CYAN}${TARGET_DIR}${RESET}"

@@ -169,6 +169,7 @@ local parsedSearch = Core.parseSearchResponse({
 assert(parsedSearch.totalResults == 38 and #parsedSearch.results == 2)
 assert(parsedSearch.results[1].surahNumber == 73 and parsedSearch.results[1].number == 19)
 assert(parsedSearch.results[1].text == "Verily, this is an admonition!")
+assert(parsedSearch.results[1].highlightedText == "Verily, this is an **admonition**!")
 assert(parsedSearch.results[1].hasTranslation == true)
 assert(parsedSearch.results[2].hasTranslation == false)
 
@@ -181,5 +182,245 @@ local parsedChapter = Core.parseChapterResponse({
 assert(#parsedChapter.results == 1 and parsedChapter.results[1].text == "O you wrapped in garments!")
 assert(parsedChapter.totalPages == 2)
 print("  Pass: Search and chapter payload parsers clean tags and track translation state")
+
+print("Test 14: UTF-8 and Markdown-safe preview truncation")
+local arabicMixed = "Verily **Muhammad صلى الله عليه وسلم** is the **Messenger** of Allah to all mankind."
+local trunc1 = Core.truncateMarkdownPreview(arabicMixed, 28)
+assert(trunc1:sub(-3) == "…" or trunc1:sub(-3) == "\226\128\166", "Expected ellipsis")
+local _, boldCount1 = trunc1:gsub("%*%*", "")
+assert((boldCount1 % 2) == 0, "Bold markers must stay balanced: " .. trunc1)
+-- Ensure no dangling half-UTF-8 byte at boundary before ellipsis
+local prefixOnly = trunc1:gsub("…$", "")
+local validUtf8 = true
+local idx = 1
+while idx <= #prefixOnly do
+    local b = string.byte(prefixOnly, idx)
+    if b < 128 then idx = idx + 1
+    elseif b >= 194 and b <= 223 then idx = idx + 2
+    elseif b >= 224 and b <= 239 then idx = idx + 3
+    elseif b >= 240 and b <= 244 then idx = idx + 4
+    else validUtf8 = false; break end
+end
+assert(validUtf8 and idx == #prefixOnly + 1, "Invalid UTF-8 boundary produced by truncateMarkdownPreview")
+print("  Pass: UTF-8 and Markdown **bold** tags stay intact on truncation")
+
+print("Test 15: History & recent persistence round-trip and local offline search")
+local hPersist = Core.createHistory(3)
+Core.historyPush(hPersist, Core.buildVerseObject(1, 1, "First"))
+Core.historyPush(hPersist, Core.buildVerseObject(39, 45, "When Allah Alone is mentioned"))
+Core.historyBack(hPersist)
+local exportedH = Core.exportHistory(hPersist)
+local hRestored = Core.createHistory(3)
+assert(Core.importHistory(hRestored, exportedH) == true)
+assert(#hRestored.items == 2 and hRestored.index == 1)
+assert(Core.historyForward(hRestored).surahNumber == 39)
+
+local rec = Core.importRecent({
+    Core.buildVerseObject(1, 1, "Fatihah"),
+    Core.buildVerseObject(1, 1, "Duplicate"),
+    Core.buildVerseObject(2, 255, "Kursi"),
+    { surahNumber = 999, number = 1, text = "Invalid" },
+}, 4)
+assert(#rec == 2 and rec[1].surahNumber == 1 and rec[2].surahNumber == 2)
+
+local offlineHits = Core.searchLocalVerses(hRestored.items, "mentioned")
+assert(#offlineHits == 1 and offlineHits[1].surahNumber == 39 and offlineHits[1].number == 45)
+
+local vcMap = {
+    ["1:1"] = Core.buildVerseObject(1, 1, "Fatihah"),
+    ["73:19"] = Core.buildVerseObject(73, 19, "Admonition"),
+    ["999:1"] = { surahNumber = 999, number = 1, text = "Bad" },
+}
+local vcExport = Core.exportVerseCache(vcMap, { "73:19", "1:1" }, 10)
+assert(#vcExport == 2 and vcExport[1].surahNumber == 73 and vcExport[2].surahNumber == 1)
+local vcRestored, vcOrder = Core.importVerseCache(vcExport, 10)
+assert(vcRestored["73:19"] ~= nil and vcRestored["1:1"] ~= nil and vcOrder[1] == "73:19")
+print("  Pass: History/recent/verse-cache serialization and local offline fallback search work")
+
+print("Test 16: Mocked runtime smoke test for main.luau & search_panel.luau")
+do
+    local realRequire = require
+    local savedFiles = {}
+    local stateStore = {}
+    local watchers = {}
+    local widgetTree = nil
+    local panelTree = nil
+
+    local function findNodes(node, pred, out)
+        out = out or {}
+        if type(node) ~= "table" then return out end
+        if pred(node) then table.insert(out, node) end
+        for _, ch in ipairs(node.children or {}) do
+            findNodes(ch, pred, out)
+        end
+        return out
+    end
+
+    local savedNoctalia = _G.noctalia
+    local savedUi = _G.ui
+    local savedDesktopWidget = _G.desktopWidget
+    local savedPanel = _G.panel
+
+    _G.require = function(p)
+        if p == "./quran_core.luau" then return Core end
+        return realRequire(p)
+    end
+    _G.noctalia = {
+        pluginDataDir = function() return "/tmp/quran_smoke" end,
+        mkdirAll = function() end,
+        readFile = function(p) return savedFiles[p] end,
+        writeFile = function(p, c) savedFiles[p] = c end,
+        copyToClipboard = function() return true end,
+        runAsync = function() end,
+        setUpdateInterval = function() end,
+        togglePanel = function() end,
+        nowMs = function() return 1000000 end,
+        json = {
+            encode = function(t)
+                if t.seq and t.verse then
+                    return string.format("SEL|%d|%d|%d|%s", t.seq, t.verse.surahNumber, t.verse.number, t.verse.text)
+                end
+                return "JSON"
+            end,
+            decode = function(s)
+                if type(s) ~= "string" then return nil end
+                local seq, sn, an, tx = s:match("^SEL|(%d+)|(%d+)|(%d+)|(.*)$")
+                if seq then
+                    return { seq = tonumber(seq), verse = Core.buildVerseObject(tonumber(sn), tonumber(an), tx) }
+                end
+                if s == "MOCK_AZ_ZUMAR" then
+                    return { verse = { translations = { { resource_id = 203, text = "When Allah Alone is mentioned." } } } }
+                end
+                return nil
+            end,
+        },
+        http = function(req, cb)
+            cb({ ok = true, status = 200, body = "MOCK_AZ_ZUMAR" })
+            return true
+        end,
+        state = {
+            set = function(k, v)
+                stateStore[k] = v
+                for _, fn in ipairs(watchers[k] or {}) do fn(v) end
+            end,
+            watch = function(k, fn)
+                watchers[k] = watchers[k] or {}
+                table.insert(watchers[k], fn)
+            end,
+        },
+    }
+    local function ctor(t)
+        return function(props, children) return { type = t, props = props or {}, children = children or {} } end
+    end
+    _G.ui = {
+        column = ctor("column"), row = ctor("row"), box = ctor("box"),
+        label = ctor("label"), glyph = ctor("glyph"), separator = ctor("separator"),
+        button = ctor("button"), input = ctor("input"), markdown = ctor("markdown"),
+        scroll = ctor("scroll"),
+    }
+    _G.desktopWidget = {
+        setWantsSecondTicks = function() end,
+        render = function(tree) widgetTree = tree end,
+    }
+    _G.panel = {
+        render = function(tree) panelTree = tree end,
+        close = function() end,
+        setNeedsFrameTick = function() end,
+    }
+
+    dofile("main.luau")
+    assert(widgetTree ~= nil, "main.luau did not render")
+    local mds = findNodes(widgetTree, function(n) return n.type == "markdown" end)
+    assert(#mds == 1 and mds[1].props.width == 352, "Expected scrollbar-safe 352px markdown width")
+
+    dofile("search_panel.luau")
+    onOpen()
+    local inputs = findNodes(panelTree, function(n) return n.type == "input" end)
+    assert(#inputs == 1)
+    inputs[1].props.onChange("39:45")
+    local clearBtns = findNodes(panelTree, function(n) return n.type == "button" and n.props.key == "search_clear_btn" end)
+    assert(#clearBtns == 1 and clearBtns[1].props.glyph == "x", "Clear button must have key and x glyph")
+    inputs[1].props.onSubmit("39:45")
+    assert(stateStore.selectedVerse ~= nil and stateStore.selectedVerse:find("|39|45|"), "Search selection failed")
+
+    -- Clear query to empty state, then verify Clear recent appears and clears cleanly
+    clearBtns[1].props.onClick()
+    local clearRecentBtns = findNodes(panelTree, function(n) return n.type == "button" and n.props.text == "Clear recent" end)
+    assert(#clearRecentBtns == 1, "Expected Clear recent button after selection")
+    clearRecentBtns[1].props.onClick()
+    local clearRecentAfter = findNodes(panelTree, function(n) return n.type == "button" and n.props.text == "Clear recent" end)
+    assert(#clearRecentAfter == 0, "Clear recent should disappear once cleared")
+
+    -- Verify SURAH AZ-ZUMAR header caps maxWidth, and long Surahs (e.g. 74:56) scale down fontSize
+    local surahLabels = findNodes(widgetTree, function(n) return n.type == "label" and tostring(n.props.text):find("SURAH AZ%-ZUMAR") end)
+    assert(#surahLabels == 1 and surahLabels[1].props.fontSize == 18 and surahLabels[1].props.maxWidth == 285)
+    stateStore.selectedVerse = nil
+    inputs[1].props.onSubmit("74:56")
+    local longLabels = findNodes(widgetTree, function(n) return n.type == "label" and tostring(n.props.text):find("SURAH AL%-MUDDATHTHIR") end)
+    assert(#longLabels == 1 and longLabels[1].props.fontSize == 15 and longLabels[1].props.maxWidth == 285)
+
+    _G.require = realRequire
+    _G.noctalia = savedNoctalia
+    _G.ui = savedUi
+    _G.desktopWidget = savedDesktopWidget
+    _G.panel = savedPanel
+end
+print("  Pass: End-to-end mocked UI & state smoke test passed")
+
+print("Test 17: Multi-verse range parsing, formatting, history, and fetching")
+local r1 = Core.parseVerseQuery("fatiha 3-5")
+assert(r1.kind == "verse" and r1.surah == 1 and r1.ayah == 3 and r1.endAyah == 5)
+local r2 = Core.parseVerseQuery("1:3-5")
+assert(r2.kind == "verse" and r2.surah == 1 and r2.ayah == 3 and r2.endAyah == 5)
+local r3 = Core.parseVerseQuery("baqarah 2:255-257")
+assert(r3.kind == "verse" and r3.surah == 2 and r3.ayah == 255 and r3.endAyah == 257)
+local rSame = Core.parseVerseQuery("1:3-3")
+assert(rSame.kind == "verse" and rSame.surah == 1 and rSame.ayah == 3 and rSame.endAyah == nil)
+
+local rErrRev = Core.parseVerseQuery("fatiha 5-3")
+assert(rErrRev.kind == "error" and string.find(rErrRev.message, "End ayah"))
+local rErrOob = Core.parseVerseQuery("fatiha 3-9")
+assert(rErrOob.kind == "error" and string.find(rErrOob.message, "7 ayahs"))
+local rErrCap = Core.parseVerseQuery("baqarah 1-30")
+assert(rErrCap.kind == "error" and string.find(rErrCap.message, "limited to 20"))
+
+local combinedRange = Core.buildVerseRangeObject(1, 3, 5, {
+    Core.buildVerseObject(1, 3, "The Most Gracious, the Most Merciful."),
+    Core.buildVerseObject(1, 4, "The Only Owner of the Day of Recompense."),
+    Core.buildVerseObject(1, 5, "You (Alone) we worship, and You (Alone) we ask for help."),
+})
+assert(Core.formatVerseRef(combinedRange) == "1:3-5")
+assert(Core.formatVerseCitation(combinedRange) == "Surah Al-Fatihah 1:3-5")
+assert(combinedRange.url == "https://quran.com/1:3-5")
+assert(string.find(combinedRange.text, "%(3%).-\n%(4%).-\n%(5%)"))
+
+local hRange = Core.createHistory(10)
+assert(Core.historyPush(hRange, Core.buildVerseObject(1, 3, "Single")) == true)
+assert(Core.historyPush(hRange, combinedRange) == true, "Range 1:3-5 must be distinct from single 1:3")
+
+local fetchedRange = nil
+Core.fetchVerseRangeData(
+    function(url, cb)
+        assert(string.find(url, "from=3&to=5"))
+        cb({ ok = true, status = 200, body = "RANGE" })
+        return true
+    end,
+    function()
+        return {
+            verses = {
+                { verse_key = "1:3", verse_number = 3, translations = { { text = "Ayah 3" } } },
+                { verse_key = "1:4", verse_number = 4, translations = { { text = "Ayah 4" } } },
+                { verse_key = "1:5", verse_number = 5, translations = { { text = "Ayah 5" } } },
+            },
+        }
+    end,
+    1, 3, 5,
+    function(res) fetchedRange = res end
+)
+assert(fetchedRange ~= nil and fetchedRange.combined.endNumber == 5 and #fetchedRange.items == 3)
+-- Regression: M.trim must return a single string so tonumber(Core.trim(x)) never passes gsub count as radix
+local trimmedNum = tonumber(Core.trim("  5  "))
+assert(trimmedNum == 5, "tonumber(Core.trim(...)) regression failed")
+print("  Pass: Multi-verse ranges parse, validate, format, cache, and fetch cleanly")
 
 print("All edge case unit tests PASSED")

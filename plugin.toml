@@ -1,13 +1,13 @@
 id = "hamzzaqureshi/quran-verse"
 name = "Quran Verse"
-version = "1.0.0"
+version = "1.1.0"
 plugin_api = 24
 author = "Hamza Qureshi"
 icon = "book"
 license = "MIT"
 dependencies = ["xdg-open"]
 tags = ["desktop", "language", "time", "utility"]
-description = "Daily Quran verse desktop widget with English Hilali-Khan translation and random verse exploration for Noctalia."
+description = "Daily Quran verse desktop widget with Hilali-Khan translation, history navigation, and floating search panel for Noctalia."
 
 [[desktop_widget]]
 id = "quran-verse"
@@ -18,8 +18,10 @@ id = "search"
 name = "Quran Search"
 icon = "search"
 entry = "search_panel.luau"
-width = 500
-height = 480
+width = 720
+height = 660
 placement = "floating"
+position = "center"
+open_near_click = false
 keyboard_focus = "exclusive"
 dismiss_on_outside_click = true

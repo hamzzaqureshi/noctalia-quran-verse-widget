@@ -11,6 +11,7 @@ M.QURAN_SEARCH_API = "https://api.quran.com/api/v4/search"
 M.QURANENC_API = "https://quranenc.com/api/v1/translation/aya/english_hilali_khan"
 M.USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) Noctalia-Quran-Verse-Widget/1.0"
 M.TOTAL_QURAN_VERSES = 6236
+M.MAX_VERSE_RANGE = 20
 
 -- 114 Surah transliterations
 M.SURAH_NAMES = {
@@ -154,7 +155,8 @@ M.QUICK_PICKS = {
 
 function M.trim(s)
     if s == nil then return "" end
-    return tostring(s):gsub("^%s+", ""):gsub("%s+$", "")
+    local trimmed = tostring(s):gsub("^%s+", ""):gsub("%s+$", "")
+    return trimmed
 end
 
 function M.urlEncode(str)
@@ -176,7 +178,75 @@ function M.cleanTranslation(text)
     -- Strip existing surrounding quotes to prevent double-quote artifacts
     s = s:gsub('^["\'“”]+', ""):gsub('["\'“”]+$', "")
     s = s:gsub('["\'“”]%.$', ".")
-    return s:gsub("^%s+", ""):gsub("%s+$", "")
+    local cleaned = s:gsub("^%s+", ""):gsub("%s+$", "")
+    return cleaned
+end
+
+function M.highlightSearchSnippet(text)
+    if text == nil then return "" end
+    local s = tostring(text):gsub("<sup[^>]*>.-</sup>", "")
+    s = s:gsub("<em>(.-)</em>", "**%1**")
+    return M.cleanTranslation(s)
+end
+
+function M.cleanVerseLines(text)
+    if text == nil then return "" end
+    local lines = {}
+    for line in tostring(text):gmatch("[^\r\n]+") do
+        local c = M.cleanTranslation(line)
+        if c ~= "" then
+            table.insert(lines, c)
+        end
+    end
+    return table.concat(lines, "\n")
+end
+-- UTF-8 codepoint-safe truncation that keeps Markdown **bold** markers balanced
+function M.truncateMarkdownPreview(text, maxChars)
+    local s = tostring(text or "")
+    local limit = maxChars or 210
+    if s == "" or limit <= 0 then return "" end
+
+    local count = 0
+    local cutByte = nil
+    for i = 1, #s do
+        local b = string.byte(s, i)
+        if b < 128 or b >= 192 then
+            count = count + 1
+            if count > limit then
+                cutByte = i - 1
+                break
+            end
+        end
+    end
+
+    if cutByte == nil then
+        return s
+    end
+
+    local sliced = s:sub(1, cutByte)
+    -- Prefer cutting at a word boundary when near the end
+    local lastSpace = sliced:match("^.*()%s+")
+    if lastSpace ~= nil and lastSpace > math.floor(#sliced * 0.7) then
+        sliced = sliced:sub(1, lastSpace - 1)
+    end
+    sliced = sliced:gsub("%s+$", ""):gsub("%*$", "")
+
+    local _, boldCount = sliced:gsub("%*%*", "")
+    if (boldCount % 2) == 1 then
+        sliced = sliced .. "**"
+    end
+    return sliced .. "…"
+end
+
+function M.formatVerseRef(v)
+    if v == nil then return "" end
+    local s = tonumber(v.surahNumber) or 1
+    local a = tonumber(v.number) or 1
+    local e = tonumber(v.endNumber)
+    if e ~= nil and e > a then
+        return string.format("%d:%d-%d", s, a, e)
+    end
+    return string.format("%d:%d", s, a)
 end
 
 function M.formatVerseCitation(v)
@@ -185,7 +255,7 @@ function M.formatVerseCitation(v)
     if not surahName:match("^Surah%s+") and not surahName:match("^SURAH%s+") then
         surahName = "Surah " .. surahName
     end
-    return string.format("%s %d:%d", surahName, v.surahNumber or 1, v.number or 1)
+    return string.format("%s %s", surahName, M.formatVerseRef(v))
 end
 
 function M.verseForDate(key)
@@ -222,18 +292,51 @@ function M.parseVerseKey(key)
     return tonumber(s), tonumber(a)
 end
 
-function M.buildVerseObject(surah, ayah, text)
+function M.buildVerseObject(surah, ayah, text, endAyah)
     local surahNum = tonumber(surah) or 1
     local ayahNum = tonumber(ayah) or 1
+    local endNum = tonumber(endAyah)
     local surahName = M.SURAH_NAMES[surahNum] or ("Surah " .. tostring(surahNum))
-    return {
+    local isRange = (endNum ~= nil and endNum > ayahNum)
+    local obj = {
         surah = surahName,
         surahNumber = surahNum,
         number = ayahNum,
-        text = M.cleanTranslation(text),
+        text = isRange and M.cleanVerseLines(text) or M.cleanTranslation(text),
         author = "Hilali-Khan",
         url = string.format("https://quran.com/%d:%d", surahNum, ayahNum),
     }
+    if isRange then
+        obj.endNumber = endNum
+        obj.url = string.format("https://quran.com/%d:%d-%d", surahNum, ayahNum, endNum)
+    end
+    return obj
+end
+
+function M.buildVerseRangeObject(surah, startAyah, endAyah, versesList)
+    local sNum = tonumber(surah) or 1
+    local startN = tonumber(startAyah) or 1
+    local endN = tonumber(endAyah) or startN
+    if endN <= startN and type(versesList) == "table" and #versesList == 1 then
+        return M.buildVerseObject(sNum, startN, versesList[1].text or "")
+    end
+
+    local byNum = {}
+    for _, v in ipairs(versesList or {}) do
+        if v ~= nil and v.number ~= nil then
+            byNum[tonumber(v.number)] = M.cleanTranslation(v.text or "")
+        end
+    end
+
+    local parts = {}
+    for a = startN, endN do
+        local t = byNum[a]
+        if t ~= nil and t ~= "" then
+            table.insert(parts, string.format("(%d) %s", a, t))
+        end
+    end
+    local combinedText = table.concat(parts, "\n")
+    return M.buildVerseObject(sNum, startN, combinedText, endN)
 end
 
 -- Text normalization & fuzzy matching for Surah search
@@ -394,7 +497,7 @@ function M.matchSurahs(rawQuery, limit)
     return results
 end
 
-local function validateVerseRef(surahNum, ayahNum, aliasLabel, surahs)
+local function validateVerseRef(surahNum, ayahNum, endAyahNum, aliasLabel, surahs)
     if surahNum < 1 or surahNum > 114 then
         return { kind = "error", message = "Surah number must be between 1 and 114." }
     end
@@ -405,10 +508,34 @@ local function validateVerseRef(surahNum, ayahNum, aliasLabel, surahs)
             message = string.format("Surah %s (%d) has %d ayahs (1–%d).", M.SURAH_NAMES[surahNum], surahNum, maxAyah, maxAyah),
         }
     end
+    if endAyahNum ~= nil then
+        if endAyahNum < 1 or endAyahNum > maxAyah then
+            return {
+                kind = "error",
+                message = string.format("Surah %s (%d) has %d ayahs (1–%d).", M.SURAH_NAMES[surahNum], surahNum, maxAyah, maxAyah),
+            }
+        end
+        if endAyahNum < ayahNum then
+            return {
+                kind = "error",
+                message = string.format("End ayah (%d) must be >= start ayah (%d).", endAyahNum, ayahNum),
+            }
+        end
+        if (endAyahNum - ayahNum + 1) > M.MAX_VERSE_RANGE then
+            return {
+                kind = "error",
+                message = string.format("Range is limited to %d ayahs at a time (e.g. %d:%d-%d).", M.MAX_VERSE_RANGE, surahNum, ayahNum, ayahNum + 4),
+            }
+        end
+        if endAyahNum == ayahNum then
+            endAyahNum = nil
+        end
+    end
     return {
         kind = "verse",
         surah = surahNum,
         ayah = ayahNum,
+        endAyah = endAyahNum,
         surahName = M.SURAH_NAMES[surahNum],
         ayahCount = maxAyah,
         aliasLabel = aliasLabel,
@@ -428,20 +555,28 @@ function M.parseVerseQuery(rawQuery)
     -- 1. Famous verse shortcuts (e.g. "ayat al-kursi", "kursi")
     local aliasHit = M.VERSE_ALIASES[norm] or M.VERSE_ALIASES[stripped]
     if aliasHit ~= nil then
-        return validateVerseRef(aliasHit.surah, aliasHit.ayah, aliasHit.label)
+        return validateVerseRef(aliasHit.surah, aliasHit.ayah, nil, aliasHit.label)
     end
 
-    -- 2. Numeric reference: 73:19, 73 19, 73.19, 73/19, s73:19, surah 73 ayah 19, 73:19-20
+    -- 2. Numeric reference or range: 73:19, 1:3-5, 73 19, 73.19, 73/19, surah 1 ayah 3-5
     local cleanNumRef = trimmed:gsub("^[sS][uU]?[rR]?[aA]?[hH]?%s*", "")
-    local sStr, aStr = cleanNumRef:match("^(%d+)%s*[:/%.,%s]+%s*[aA]?[yY]?[aA]?[hH]?%s*(%d+)%s*%-?%s*%d*$")
+    local sStr, aStr, eStr = cleanNumRef:match("^(%d+)%s*[:/%.,%s]+%s*[aA]?[yY]?[aA]?[hH]?%s*(%d+)%s*%-%s*(%d+)%s*$")
+    if sStr ~= nil and aStr ~= nil and eStr ~= nil then
+        return validateVerseRef(tonumber(sStr), tonumber(aStr), tonumber(eStr))
+    end
+    sStr, aStr = cleanNumRef:match("^(%d+)%s*[:/%.,%s]+%s*[aA]?[yY]?[aA]?[hH]?%s*(%d+)%s*$")
     if sStr ~= nil and aStr ~= nil then
-        return validateVerseRef(tonumber(sStr), tonumber(aStr))
+        return validateVerseRef(tonumber(sStr), tonumber(aStr), nil)
     end
 
-    -- 2b. "<Surah name> S:A" e.g. "Baqarah 2:255"
-    local trailingS, trailingA = trimmed:match("%s+(%d+):(%d+)%s*$")
-    if trailingS ~= nil and trailingA ~= nil then
-        return validateVerseRef(tonumber(trailingS), tonumber(trailingA))
+    -- 2b. "<Surah name> S:A" or "<Surah name> S:A-B" e.g. "Baqarah 2:255-257"
+    local tS, tA, tE = trimmed:match("%s+(%d+):(%d+)%s*%-%s*(%d+)%s*$")
+    if tS ~= nil and tA ~= nil and tE ~= nil then
+        return validateVerseRef(tonumber(tS), tonumber(tA), tonumber(tE))
+    end
+    tS, tA = trimmed:match("%s+(%d+):(%d+)%s*$")
+    if tS ~= nil and tA ~= nil then
+        return validateVerseRef(tonumber(tS), tonumber(tA), nil)
     end
 
     -- 3. Pure Surah number: 1..114 (or out-of-range number)
@@ -458,12 +593,20 @@ function M.parseVerseQuery(rawQuery)
         }
     end
 
-    -- 4. "<Surah name or alias> <ayah>" e.g. "Baqarah 255", "Al-Muzzammil:19", "surah yasin ayah 82"
-    local prefixPart, tailAyah = trimmed:match("^(.-[%a'’])%s*[:/%.,%s]+%s*[aA]?[yY]?[aA]?[hH]?%s*(%d+)%s*%-?%s*%d*$")
+    -- 4. "<Surah name or alias> <ayah>" or "<Surah> <start>-<end>" e.g. "fatiha 3-5", "Baqarah 255"
+    local prefixPart, tailStart, tailEnd = trimmed:match("^(.-[%a'’])%s*[:/%.,%s]+%s*[aA]?[yY]?[aA]?[hH]?%s*(%d+)%s*%-%s*(%d+)%s*$")
+    if prefixPart ~= nil and tailStart ~= nil and tailEnd ~= nil then
+        local surahMatches = M.matchSurahs(prefixPart, 4)
+        if #surahMatches > 0 and surahMatches[1].score >= 60 then
+            return validateVerseRef(surahMatches[1].number, tonumber(tailStart), tonumber(tailEnd), nil, surahMatches)
+        end
+    end
+    local tailAyah
+    prefixPart, tailAyah = trimmed:match("^(.-[%a'’])%s*[:/%.,%s]+%s*[aA]?[yY]?[aA]?[hH]?%s*(%d+)%s*$")
     if prefixPart ~= nil and tailAyah ~= nil then
         local surahMatches = M.matchSurahs(prefixPart, 4)
         if #surahMatches > 0 and surahMatches[1].score >= 60 then
-            return validateVerseRef(surahMatches[1].number, tonumber(tailAyah), nil, surahMatches)
+            return validateVerseRef(surahMatches[1].number, tonumber(tailAyah), nil, nil, surahMatches)
         end
     end
 
@@ -499,7 +642,7 @@ function M.historyPush(hist, verseObj)
 
     if hist.index > 0 then
         local cur = hist.items[hist.index]
-        if cur ~= nil and cur.surahNumber == verseObj.surahNumber and cur.number == verseObj.number then
+        if cur ~= nil and cur.surahNumber == verseObj.surahNumber and cur.number == verseObj.number and cur.endNumber == verseObj.endNumber then
             hist.items[hist.index] = verseObj
             return false
         end
@@ -534,6 +677,158 @@ function M.historyForward(hist)
     if not M.historyCanForward(hist) then return nil end
     hist.index = hist.index + 1
     return hist.items[hist.index]
+end
+
+local function sanitizePersistedVerse(v)
+    if type(v) ~= "table" then return nil end
+    local sNum = tonumber(v.surahNumber)
+    local aNum = tonumber(v.number)
+    if sNum == nil or aNum == nil or sNum < 1 or sNum > 114 then return nil end
+    local maxAyah = M.SURAH_VERSE_COUNTS[sNum] or 1
+    if aNum < 1 or aNum > maxAyah then return nil end
+    local eNum = tonumber(v.endNumber)
+    local txt = v.text or ""
+    if eNum ~= nil and (eNum <= aNum or eNum > maxAyah) then
+        eNum = nil
+    elseif eNum ~= nil then
+        txt = tostring(txt):gsub(" %((%d+)%) ", "\n(%1) ")
+    end
+    return M.buildVerseObject(sNum, aNum, txt, eNum)
+end
+
+function M.exportHistory(hist)
+    if hist == nil or type(hist.items) ~= "table" then
+        return { items = {}, index = 0 }
+    end
+    return {
+        items = hist.items,
+        index = hist.index or 0,
+    }
+end
+
+function M.importHistory(hist, data)
+    if hist == nil or type(data) ~= "table" or type(data.items) ~= "table" then
+        return false
+    end
+    local cleaned = {}
+    local maxEntries = hist.maxEntries or 50
+    for _, raw in ipairs(data.items) do
+        local v = sanitizePersistedVerse(raw)
+        if v ~= nil then
+            table.insert(cleaned, v)
+        end
+    end
+    while #cleaned > maxEntries do
+        table.remove(cleaned, 1)
+    end
+    hist.items = cleaned
+    if #cleaned == 0 then
+        hist.index = 0
+        return false
+    end
+    local idx = tonumber(data.index) or #cleaned
+    if idx < 1 then idx = 1 end
+    if idx > #cleaned then idx = #cleaned end
+    hist.index = math.floor(idx)
+    return true
+end
+
+function M.exportRecent(list)
+    local out = {}
+    if type(list) ~= "table" then return out end
+    for _, raw in ipairs(list) do
+        local v = sanitizePersistedVerse(raw)
+        if v ~= nil then
+            table.insert(out, v)
+        end
+    end
+    return out
+end
+
+function M.importRecent(rawList, maxItems)
+    local out = {}
+    if type(rawList) ~= "table" then return out end
+    local seen = {}
+    local cap = maxItems or 4
+    for _, raw in ipairs(rawList) do
+        local v = sanitizePersistedVerse(raw)
+        if v ~= nil then
+            local key = tostring(v.surahNumber) .. ":" .. tostring(v.number)
+            if not seen[key] then
+                seen[key] = true
+                table.insert(out, v)
+                if #out >= cap then break end
+            end
+        end
+    end
+    return out
+end
+
+function M.exportVerseCache(cacheMap, orderList, maxItems)
+    local out = {}
+    if type(cacheMap) ~= "table" then return out end
+    local cap = maxItems or 250
+    local seen = {}
+    if type(orderList) == "table" then
+        for _, key in ipairs(orderList) do
+            local v = sanitizePersistedVerse(cacheMap[key])
+            if v ~= nil and not seen[key] then
+                seen[key] = true
+                table.insert(out, v)
+                if #out >= cap then return out end
+            end
+        end
+    end
+    for key, raw in pairs(cacheMap) do
+        if not seen[key] then
+            local v = sanitizePersistedVerse(raw)
+            if v ~= nil then
+                seen[key] = true
+                table.insert(out, v)
+                if #out >= cap then break end
+            end
+        end
+    end
+    return out
+end
+
+function M.importVerseCache(rawList, maxItems)
+    local cacheMap = {}
+    local orderList = {}
+    if type(rawList) ~= "table" then return cacheMap, orderList end
+    local cap = maxItems or 250
+    for _, raw in ipairs(rawList) do
+        local v = sanitizePersistedVerse(raw)
+        if v ~= nil then
+            local key = tostring(v.surahNumber) .. ":" .. tostring(v.number)
+            if cacheMap[key] == nil then
+                cacheMap[key] = v
+                table.insert(orderList, key)
+                if #orderList >= cap then break end
+            end
+        end
+    end
+    return cacheMap, orderList
+end
+
+function M.searchLocalVerses(verses, rawQuery)
+    local q = string.lower(M.trim(rawQuery))
+    if q == "" or type(verses) ~= "table" then return {} end
+    local matches = {}
+    local seen = {}
+    for _, v in ipairs(verses) do
+        if v ~= nil and v.surahNumber ~= nil and v.number ~= nil then
+            local key = tostring(v.surahNumber) .. ":" .. tostring(v.number)
+            if not seen[key] then
+                local hay = string.lower(tostring(v.surah or "") .. " " .. tostring(v.text or ""))
+                if hay:find(q, 1, true) ~= nil then
+                    seen[key] = true
+                    table.insert(matches, v)
+                end
+            end
+        end
+    end
+    return matches
 end
 
 -- API Response Parsers (pure, testable without network)
@@ -586,6 +881,7 @@ function M.parseSearchResponse(decoded)
                 local v = M.buildVerseObject(surahNum, ayahNum, rawText)
                 v.verseKey = r.verse_key
                 v.hasTranslation = hasTranslation
+                v.highlightedText = M.highlightSearchSnippet(rawText)
                 table.insert(items, v)
             end
         end
@@ -625,6 +921,16 @@ function M.parseChapterResponse(decoded, surah)
 end
 
 -- Unified network fetchers (dependency-injected for easy testing & Noctalia use)
+function M.makeHttpGet(httpFn)
+    return function(url, callback)
+        return httpFn({
+            url = url,
+            method = "GET",
+            headers = { "Accept: application/json", "User-Agent: " .. M.USER_AGENT },
+        }, callback)
+    end
+end
+
 function M.fetchVerseData(httpGetFn, jsonDecodeFn, surah, ayah, callback)
     local function tryQuranEncFallback()
         local encUrl = string.format("%s/%d/%d", M.QURANENC_API, surah, ayah)
@@ -705,6 +1011,66 @@ function M.fetchSurahAyahsApi(httpGetFn, jsonDecodeFn, surah, page, perPage, cal
     end)
     if not started then
         callback(nil, "start")
+    end
+end
+
+function M.fetchVerseRangeData(httpGetFn, jsonDecodeFn, surah, startAyah, endAyah, callback)
+    local sNum = tonumber(surah) or 1
+    local sAyah = tonumber(startAyah) or 1
+    local eAyah = tonumber(endAyah) or sAyah
+    if eAyah <= sAyah then
+        M.fetchVerseData(httpGetFn, jsonDecodeFn, sNum, sAyah, function(v, err)
+            if v ~= nil then
+                callback({ combined = v, items = { v } }, nil)
+            else
+                callback(nil, err)
+            end
+        end)
+        return
+    end
+
+    local function fallbackSequential()
+        local collected = {}
+        local function fetchNext(curAyah)
+            if curAyah > eAyah then
+                local combined = M.buildVerseRangeObject(sNum, sAyah, eAyah, collected)
+                callback({ combined = combined, items = collected }, nil)
+                return
+            end
+            M.fetchVerseData(httpGetFn, jsonDecodeFn, sNum, curAyah, function(v, err)
+                if v == nil then
+                    callback(nil, err)
+                    return
+                end
+                table.insert(collected, v)
+                fetchNext(curAyah + 1)
+            end)
+        end
+        fetchNext(sAyah)
+    end
+
+    local url = string.format("%s/%d?translations=203&from=%d&to=%d&per_page=50", M.QURAN_CHAPTER_API, sNum, sAyah, eAyah)
+    local started = httpGetFn(url, function(res)
+        if res.ok and res.status >= 200 and res.status < 300 then
+            local parsed = M.parseChapterResponse(jsonDecodeFn(res.body), sNum)
+            if parsed ~= nil and parsed.results ~= nil and #parsed.results > 0 then
+                local items = {}
+                for _, item in ipairs(parsed.results) do
+                    if item.number >= sAyah and item.number <= eAyah then
+                        table.insert(items, item)
+                    end
+                end
+                if #items == (eAyah - sAyah + 1) then
+                    local combined = M.buildVerseRangeObject(sNum, sAyah, eAyah, items)
+                    callback({ combined = combined, items = items }, nil)
+                    return
+                end
+            end
+        end
+        fallbackSequential()
+    end)
+    if not started then
+        fallbackSequential()
     end
 end
 

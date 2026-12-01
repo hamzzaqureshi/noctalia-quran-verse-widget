@@ -24,12 +24,13 @@ The widget stays inside a fixed 420x260 px card. It updates at midnight, caches 
 
 - **Hilali-Khan Translation**: Fetches verses from the Quran.com API (resource ID 203) and falls back to QuranEnc.
 - **Calendar Verse Sequence**: Maps each day of the year to one ayah across all 6,236 verses.
-- **History Navigation**: Steps back and forward through up to 50 viewed verses in your session.
+- **History Navigation**: Steps back and forward through up to 50 viewed verses and persists history across restarts.
 - **Random Verse Prefetch**: Keeps two random verses ready in memory for instant refresh clicks.
-- **Quran Search Panel**: Searches by `Surah:Ayah`, fuzzy Surah name, Surah ayah browser, or full-text keywords.
-- **Offline Cache**: Saves the daily verse to `verse.json` and falls back to Surah Al-Fatihah 1:1 on offline first runs.
+- **Quran Search Panel**: Searches by `Surah:Ayah`, ayah ranges (`fatiha 3-5`), fuzzy Surah names, 114-Surah browsing, or keywords.
+- **Multi-Verse Ranges**: Loads continuous passages up to 20 ayahs with each verse on its own line.
+- **Offline Cache**: Saves the daily verse, history, recent picks, and up to 80 cached verses locally.
 - **Typography Cleanup**: Strips HTML tags, footnote superscripts, and extra quotes while keeping Arabic honorific calligraphy (`صلى الله عليه وسلم`).
-- **Fixed Card Layout**: Uses a scrollable container inside 420x260 px for long passages such as Ayat al-Dayn (2:282).
+- **Fixed Card Layout**: Adapts long Surah titles and wraps text cleanly inside a 420x260 px scrollable card.
 
 ---
 
@@ -80,7 +81,7 @@ cd noctalia-quran-verse-widget
 ./install.sh -y
 ```
 
-The script copies the plugin into `~/.local/share/noctalia/sources/local-plugins/quran-verse`, registers the catalog entry, enables the plugin, and opens the layout editor.
+The script reads metadata from `plugin.toml`, copies the plugin into `~/.local/share/noctalia/sources/local-plugins/quran-verse`, registers the catalog entry, enables the plugin, and opens the layout editor.
 
 ### Manual Installation
 
@@ -99,11 +100,11 @@ The script copies the plugin into `~/.local/share/noctalia/sources/local-plugins
    [[plugin]]
    id = "hamzzaqureshi/quran-verse"
    name = "Quran Verse"
-   version = "1.0.0"
+   version = "1.1.0"
    author = "hamzzaqureshi"
    license = "MIT"
    icon = "book"
-   description = "Daily Quran verse desktop widget with English Hilali-Khan translation and random verse exploration for Noctalia."
+   description = "Daily Quran verse desktop widget with Hilali-Khan translation, history navigation, and floating search panel for Noctalia."
    plugin_api = 24
    tags = ["desktop", "language", "time", "utility"]
    ```
@@ -142,6 +143,7 @@ flowchart TD
 noctalia-quran-verse-widget/
 ├── .gitignore              # Git ignore patterns
 ├── .luaurc                 # Luau type checker configuration
+├── .stylua.toml            # StyLua formatting configuration
 ├── LICENSE                 # MIT License
 ├── README.md               # Project documentation
 ├── assets/

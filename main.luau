@@ -40,6 +40,7 @@ local noticeUntil = nil
 local manualPending = false
 local dataFile = nil
 local lastHandledSearchSeq = nil
+local lastHandledLoadingSeq = nil
 
 local history = Core.createHistory(50)
 
@@ -66,7 +67,7 @@ end
 
 local function isCurrentVerseToday()
     if verse == nil or todayVerse == nil then return false end
-    return verse.surahNumber == todayVerse.surahNumber and verse.number == todayVerse.number
+    return verse.surahNumber == todayVerse.surahNumber and verse.number == todayVerse.number and verse.endNumber == nil
 end
 
 local function saveVerse(key)
@@ -75,7 +76,12 @@ local function saveVerse(key)
     if dir ~= nil and noctalia.mkdirAll ~= nil then
         noctalia.mkdirAll(dir)
     end
-    local encoded = noctalia.json.encode({ day = key, verse = verse })
+    local encoded = noctalia.json.encode({
+        day = key or cachedDay,
+        verse = verse,
+        todayVerse = todayVerse,
+        history = Core.exportHistory(history),
+    })
     if encoded ~= nil then
         noctalia.writeFile(dataFile, encoded)
     end
@@ -102,14 +108,17 @@ local function loadCachedVerse()
         return
     end
 
-    verse = decoded.verse
+    Core.importHistory(history, decoded.history)
     cachedDay = decoded.day
     if cachedDay == todayKey() then
-        todayVerse = decoded.verse
-        isRandomMode = false
-    end
-    if history.index == 0 then
-        Core.historyPush(history, verse)
+        todayVerse = decoded.todayVerse or decoded.verse
+        verse = (history.index > 0 and history.items[history.index]) or decoded.verse
+        isRandomMode = not isCurrentVerseToday()
+    else
+        verse = decoded.verse
+        if history.index == 0 then
+            Core.historyPush(history, verse)
+        end
     end
 end
 
@@ -131,6 +140,7 @@ local function consumeRandomFromPoolOrFetch()
         isRandomMode = not isCurrentVerseToday()
         errorKind = nil
         lastFetchClock = os.time()
+        saveVerse()
         render()
         refillPrefetchPool()
         return
@@ -144,7 +154,8 @@ end
 -- Global Action Handlers (invoked by UI callbacks)
 function copyVerseAction()
     if verse == nil or verse.text == nil or tostring(verse.text) == "" then return end
-    local clean = Core.cleanTranslation(verse.text)
+    local isRange = (verse.endNumber ~= nil and verse.endNumber > (verse.number or 1))
+    local clean = isRange and Core.cleanVerseLines(verse.text) or Core.cleanTranslation(verse.text)
     local citation = Core.formatVerseCitation(verse)
     local formatted = string.format("“%s”\n— %s", clean, citation)
     if noctalia.copyToClipboard(formatted, "text/plain") then
@@ -166,6 +177,7 @@ function historyBackAction()
     verse = prev
     isRandomMode = not isCurrentVerseToday()
     errorKind = nil
+    saveVerse()
     render()
 end
 
@@ -177,6 +189,7 @@ function historyNextAction()
             verse = fwd
             isRandomMode = not isCurrentVerseToday()
             errorKind = nil
+            saveVerse()
             render()
             return
         end
@@ -195,6 +208,7 @@ function showTodayVerseAction()
         verse = todayVerse
         Core.historyPush(history, verse)
         isRandomMode = false
+        saveVerse()
         render()
     else
         isRandomMode = false
@@ -216,6 +230,7 @@ local function applyVerseSuccess(verseData, isRandom, key)
 
     if isRandom then
         isRandomMode = not isCurrentVerseToday()
+        saveVerse()
     else
         todayVerse = verseData
         cachedDay = key
@@ -225,13 +240,7 @@ local function applyVerseSuccess(verseData, isRandom, key)
     render()
 end
 
-local function httpGet(url, callback)
-    return noctalia.http({
-        url = url,
-        method = "GET",
-        headers = { "Accept: application/json", "User-Agent: " .. Core.USER_AGENT },
-    }, callback)
-end
+local httpGet = Core.makeHttpGet(noctalia.http)
 
 -- Asynchronously keeps 2 random verses in memory for instantaneous (0ms) clicks
 refillPrefetchPool = function()
@@ -298,10 +307,26 @@ render = function()
             ui.label({ text = msg, fontSize = 15, color = "on_surface", maxWidth = 370 }),
         })
     else
-        local cleanText = Core.cleanTranslation(verse.text)
-        bodyContent = ui.column({ onClick = "copyVerseAction", flexGrow = 1, width = 384, align = "stretch" }, {
+        local isRange = (verse.endNumber ~= nil and verse.endNumber > (verse.number or 1))
+        local rawText = isRange and tostring(verse.text or ""):gsub(" %((%d+)%) ", "\n(%1) ") or verse.text
+        local cleanText = isRange and Core.cleanVerseLines(rawText) or Core.cleanTranslation(rawText)
+        local mdNodes = {}
+        local lines = {}
+        for line in cleanText:gmatch("[^\n]+") do
+            table.insert(lines, line)
+        end
+        if #lines <= 1 then
+            table.insert(mdNodes, ui.markdown({ text = "**“" .. cleanText .. "”**", width = 352 }))
+        else
+            for idx, line in ipairs(lines) do
+                local prefix = (idx == 1) and "“" or ""
+                local suffix = (idx == #lines) and "”" or ""
+                table.insert(mdNodes, ui.markdown({ text = "**" .. prefix .. line .. suffix .. "**", width = 352 }))
+            end
+        end
+        bodyContent = ui.column({ onClick = "copyVerseAction", flexGrow = 1, align = "stretch" }, {
             ui.scroll({ flexGrow = 1, align = "stretch" }, {
-                ui.markdown({ text = "**“" .. cleanText .. "”**", width = 368 }),
+                ui.column({ gap = 6, align = "stretch" }, mdNodes),
             }),
         })
     end
@@ -310,8 +335,9 @@ render = function()
     local verseNumbers = nil
     if verse ~= nil then
         surahTitle = "SURAH " .. string.upper(verse.surah or "")
-        verseNumbers = string.format("%d:%d", verse.surahNumber or 1, verse.number or 1)
+        verseNumbers = Core.formatVerseRef(verse)
     end
+    local titleFontSize = (#surahTitle <= 14 and 18) or (#surahTitle <= 18 and 16) or 15
 
     -- Consolidated single-row footer: status/attribution on the left, actions on the right
     local leftFooter
@@ -365,15 +391,16 @@ render = function()
             {
                 -- Header Row: Book Icon + SURAH <NAME> on left, citation on right
                 ui.row(
-                    { gap = 10, align = "center", justify = "space_between" },
+                    { gap = 8, align = "center", justify = "space_between" },
                     {
-                        ui.row({ gap = 10, align = "center", flexGrow = 1 }, {
-                            ui.glyph({ name = "book", size = 22, color = "primary" }),
+                        ui.row({ gap = 8, align = "center", flexGrow = 1 }, {
+                            ui.glyph({ name = "book", size = 20, color = "primary" }),
                             ui.label({
                                 text = surahTitle,
-                                fontSize = 18,
+                                fontSize = titleFontSize,
                                 fontWeight = "bold",
                                 color = "primary",
+                                maxWidth = 285,
                             }),
                         }),
                         verseNumbers and ui.label({
@@ -429,7 +456,24 @@ if noctalia.state ~= nil and noctalia.state.watch ~= nil then
         Core.historyPush(history, verse)
         isRandomMode = not isCurrentVerseToday()
         errorKind = nil
+        saveVerse()
         render()
+    end)
+
+    noctalia.state.watch("verseLoading", function(raw)
+        if raw == nil or raw == "" then return end
+        local payload = noctalia.json.decode(raw)
+        if payload == nil then return end
+        if payload.seq ~= nil and payload.seq == lastHandledLoadingSeq then return end
+        lastHandledLoadingSeq = payload.seq
+
+        if payload.error ~= nil then
+            setNotice(payload.error)
+            render()
+        elseif payload.label ~= nil then
+            setNotice("Loading " .. tostring(payload.label) .. "…")
+            render()
+        end
     end)
 end
 
