@@ -15,7 +15,8 @@ Noctalia Quran Verse shows one scheduled Quran verse each day on your Linux desk
 
 The widget stays inside a fixed 420x260 px card. It updates at midnight, caches verses to disk for offline use, and lets you browse history or search any Surah and Ayah.
 
-![Noctalia Quran Verse Desktop Widget Preview](assets/preview.png)
+![Noctalia Quran Verse Desktop Widget Preview (Dark)](assets/preview-dark.png)
+![Noctalia Quran Verse Desktop Widget Preview (Light)](assets/preview-light.png)
 
 ---
 
@@ -36,7 +37,13 @@ The widget stays inside a fixed 420x260 px card. It updates at midnight, caches 
 
 The widget follows Noctalia's native dark and light themes:
 
-![Desktop Screenshot](assets/desktop.png)
+### Dark Mode
+
+![Desktop Screenshot (Dark)](assets/desktop-dark.png)
+
+### Light Mode
+
+![Desktop Screenshot (Light)](assets/desktop-light.png)
 
 ---
 
@@ -138,8 +145,10 @@ noctalia-quran-verse-widget/
 ├── LICENSE                 # MIT License
 ├── README.md               # Project documentation
 ├── assets/
-│   ├── desktop.png         # Desktop context preview
-│   └── preview.png         # Widget preview screenshot
+│   ├── desktop-dark.png    # Dark mode desktop context preview
+│   ├── desktop-light.png   # Light mode desktop context preview
+│   ├── preview-dark.png    # Dark mode widget preview screenshot
+│   └── preview-light.png   # Light mode widget preview screenshot
 ├── install.sh              # Automated installer
 ├── main.luau               # Desktop widget UI and lifecycle
 ├── plugin.toml             # Noctalia plugin manifest
