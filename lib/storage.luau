@@ -264,7 +264,7 @@ function M.importRecent(rawList, maxItems)
     local seen = {}
     local cap = maxItems or 4
     for _, raw in ipairs(rawList) do
-        local v = sanitizePersistedVerse(raw)
+        local v = sanitizePersistedVerse(raw, true)
         if v ~= nil then
             local key = Text.verseKeyString(v.surahNumber, v.number, v.endNumber)
             if not seen[key] then

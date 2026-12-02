@@ -12,6 +12,7 @@ local CHAPTER_PAGE_SIZE = 25
 local SURAH_PAGE_SIZE = 30
 local MAX_RECENT_VERSES = 4
 local MAX_VERSE_CACHE = 80
+local MAX_CHAPTER_CACHE = 24
 
 -- UI & Search State
 local openGeneration = 0
@@ -41,6 +42,7 @@ local recentLoaded = false
 local recentFile = nil
 local widgetVerseFile = nil
 local chapterCache = {}
+local chapterCacheOrder = {}
 
 -- O(1) LRU verse cache index (head = MRU, tail = LRU)
 local verseCache = {}
@@ -325,6 +327,7 @@ local function publishSelectedVerse(verseObj)
 
     selectSeq = nextMonotonicSeq(selectSeq)
 
+    cacheVerse(verseObj, false)
     if noctalia.state ~= nil and noctalia.state.set ~= nil then
         local payload = noctalia.json.encode({
             seq = selectSeq,
@@ -336,7 +339,9 @@ local function publishSelectedVerse(verseObj)
     end
     panel.close()
 
-    cacheVerse(verseObj, true)
+    if verseCacheDirty then
+        saveVerseCache()
+    end
     recordRecentVerse(verseObj)
 end
 
@@ -352,7 +357,7 @@ local function tryBuildCachedRange(surah, startAyah, endAyah)
     return Core.buildVerseRangeObject(surah, startAyah, endAyah, items)
 end
 
-local function ensureVerseFetch(surah, ayah, endAyah, callback)
+local function ensureVerseFetch(surah, ayah, endAyah, callback, shouldCancelFn)
     loadVerseCache()
     local eNum = tonumber(endAyah)
     local isRange = (eNum ~= nil and eNum > (tonumber(ayah) or 1))
@@ -407,7 +412,7 @@ local function ensureVerseFetch(surah, ayah, endAyah, callback)
                     fn(combined, err)
                 end
             end
-        end)
+        end, shouldCancelFn)
     else
         Core.fetchVerseData(httpGet, noctalia.json.decode, surah, ayah, function(verseData, err)
             local pending = inFlightFetches[key]
@@ -468,6 +473,12 @@ local function selectVerse(surah, ayah, preloadedVerse, endAyah)
     end
 
     if cached ~= nil and cached.hasTranslation ~= false and tostring(cached.text or "") ~= "" then
+        local cleanTxt = (cached.endNumber ~= nil and cached.endNumber > (cached.number or 1))
+                and Core.cleanVerseLines(cached.text)
+            or Core.cleanTranslation(cached.text)
+        if cleanTxt ~= cached.text then
+            cached = Core.buildVerseObject(cached.surahNumber, cached.number, cached.text, cached.endNumber)
+        end
         activeSelectTarget = nil
         selecting = false
         publishSelectedVerse(cached)
@@ -490,6 +501,8 @@ local function selectVerse(surah, ayah, preloadedVerse, endAyah)
         else
             notifyLoadingState({ error = "Could not load " .. key })
         end
+    end, function()
+        return activeSelectTarget ~= key
     end)
 end
 
@@ -504,6 +517,7 @@ local function runTextSearch(rawText, page)
     local reqId = activeRequestId
 
     searching = true
+    chapterLoading = false
     searchError = nil
     selectError = nil
     render()
@@ -563,6 +577,7 @@ local function loadChapterPage(surahNum, surahName, ayahCount, page)
     end
 
     chapterLoading = true
+    searching = false
     chapterError = nil
     render()
 
@@ -575,7 +590,14 @@ local function loadChapterPage(surahNum, surahName, ayahCount, page)
             for _, v in ipairs(data.results or {}) do
                 cacheVerse(v, false)
             end
+            if chapterCache[cacheKey] == nil then
+                table.insert(chapterCacheOrder, cacheKey)
+            end
             chapterCache[cacheKey] = data
+            while #chapterCacheOrder > MAX_CHAPTER_CACHE do
+                local oldest = table.remove(chapterCacheOrder, 1)
+                chapterCache[oldest] = nil
+            end
             chapterData = data
             chapterError = nil
         else
@@ -608,6 +630,8 @@ local function handleQueryChange(text)
         searching = false
         cancelDebounce()
     elseif parsedQuery.kind == "text" then
+        activeRequestId = activeRequestId + 1
+        searching = false
         if #Core.trim(queryText) >= 3 then
             scheduleDebounce()
         else
@@ -1136,7 +1160,10 @@ local function buildDirectJumpCard()
     end
     local subLabel = "Press Enter or click to open on the widget"
     if cachedJump ~= nil and cachedJump.text ~= "" then
-        subLabel = Core.truncateMarkdownPreview(cachedJump.text, 120)
+        local cleanJump = (cachedJump.endNumber ~= nil and cachedJump.endNumber > (cachedJump.number or 1))
+                and Core.cleanVerseLines(cachedJump.text)
+            or Core.cleanTranslation(cachedJump.text)
+        subLabel = Core.truncateMarkdownPreview(cleanJump, 120)
     end
     return makeCard("direct_jump", function()
         selectVerse(parsedQuery.surah, parsedQuery.ayah, cachedJump, parsedQuery.endAyah)
@@ -1374,6 +1401,9 @@ local function renderSearchHeader()
                         viewMode = "search"
                         activeSurah = nil
                         hoveredCardKey = nil
+                        activeRequestId = activeRequestId + 1
+                        searching = false
+                        chapterLoading = false
                         handleQueryChange(queryText)
                     end,
                 }),
@@ -1385,6 +1415,9 @@ local function renderSearchHeader()
                         viewMode = "surahs"
                         activeSurah = nil
                         hoveredCardKey = nil
+                        activeRequestId = activeRequestId + 1
+                        searching = false
+                        chapterLoading = false
                         cancelDebounce()
                         render()
                     end,
@@ -1441,6 +1474,8 @@ function onOpen()
     selectError = nil
     hoveredCardKey = nil
     selecting = false
+    searching = false
+    chapterLoading = false
     render()
     prewarmQuickPicks()
 end

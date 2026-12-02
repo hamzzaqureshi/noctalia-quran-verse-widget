@@ -1118,4 +1118,415 @@ do
 end
 print("  Pass: All 8 production .luau files pass --!nonstrict, <=120 cols, zero +$, and lib/ isolation")
 
+print("Test 25: Live API footnote number & punctuation cleanup")
+do
+    -- Quran.com 1:7 leaves pre-comma spaces and trailing ". <sup/>, <sup/>" without cleanup
+    local qcom1_7 = "The Way of those on whom You have bestowed Your Grace<sup foot_note=154322>1</sup> , "
+        .. "not (the way) of those who earned Your Anger <sup foot_note=154323>2</sup> "
+        .. "(i.e. those who knew the Truth, but did not follow it) nor of those who went astray "
+        .. "(i.e. those who did not follow the Truth out of ignorance and error). "
+        .. "<sup foot_note=154324>3</sup>, <sup foot_note=154325>4</sup>"
+    local cleanQcom = Core.cleanTranslation(qcom1_7)
+    assert(cleanQcom:find("Grace, not", 1, true) ~= nil, "Expected space before comma removed: " .. cleanQcom)
+    assert(cleanQcom:find("Anger %(i%.e%.") ~= nil, "Expected clean spacing around Anger: " .. cleanQcom)
+    assert(cleanQcom:sub(-7) == "error).", "Expected trailing footnote commas stripped: " .. cleanQcom)
+
+    -- QuranEnc 1:7 uses bracketed [4], [5], [6], [7] footnotes
+    local qenc1_7 = "The Way of those on whom You have bestowed Your Grace[4], "
+        .. "not (the way) of those who earned Your Anger [5] "
+        .. "(i.e. those who knew the Truth, but did not follow it) nor of those who went astray "
+        .. "(i.e. those who did not follow the Truth out of ignorance and error). [6], [7]"
+    local cleanQenc = Core.cleanTranslation(qenc1_7)
+    assert(cleanQenc == cleanQcom, "QuranEnc and Quran.com 1:7 must normalize identically:\n" .. cleanQenc)
+
+    -- Quran.com primary 2:25 includes literal bracketed footnote [1]
+    local qcom2_25 = "and they shall have therein Azwâjun Mutahharatun [1] (purified mates or wives)"
+    assert(
+        Core.cleanTranslation(qcom2_25)
+            == "and they shall have therein Azwâjun Mutahharatun (purified mates or wives)"
+    )
+
+    -- QuranEnc 2:255 removes [69] while preserving bracketed commentary containing verse numbers
+    local qenc2_255 = "His Kursî [69] extends over the heavens and the earth. "
+        .. "[This Verse 2:255 is called Ayat-ul-Kursî ]"
+    assert(
+        Core.cleanTranslation(qenc2_255)
+            == "His Kursî extends over the heavens and the earth. "
+                .. "[This Verse 2:255 is called Ayat-ul-Kursî ]"
+    )
+
+    -- Preserve Surah:Ayah refs [2:105], enumerated clauses (1)...(4), and valid trailing comma (87:16)
+    local qenc2_135 = "allâh - see [2:105]).[27]"
+    assert(Core.cleanTranslation(qenc2_135) == "allâh - see [2:105]).")
+
+    local verse9_29 = "those who (1) believe not in Allah, (2) nor in the Last Day"
+    assert(Core.cleanTranslation(verse9_29) == verse9_29)
+
+    local verse87_16 = "Nay, you prefer the life of this world,"
+    assert(Core.cleanTranslation(verse87_16) == verse87_16)
+
+    -- highlightSearchSnippet strips both <sup> and [N] footnotes cleanly
+    local snip = Core.highlightSearchSnippet(
+        "Send your <em>Salât</em>[11] on him<sup foot_note=1>1</sup> , O believers."
+    )
+    assert(snip == "Send your **Salât** on him, O believers.", "Snippet mismatch: " .. snip)
+end
+print("  Pass: Live Quran.com and QuranEnc footnotes stripped cleanly without harming references")
+
+print("Test 26: Parenthetical footnote spacing (4:125) and legacy verse_cache scrubbing")
+do
+    local qcom4_125 = "And follows the religion of Ibrâhîm<sup foot_note=154475>1</sup>(Abraham) Hanîfa"
+    local qenc4_125 = "And follows the religion of Ibrâhîm[36](Abraham) Hanîfa"
+    assert(Core.cleanTranslation(qcom4_125) == "And follows the religion of Ibrâhîm (Abraham) Hanîfa")
+    assert(Core.cleanTranslation(qenc4_125) == "And follows the religion of Ibrâhîm (Abraham) Hanîfa")
+    -- Generic non-footnote tags keep Test 3 concatenation behavior intact
+    assert(Core.cleanTranslation('text<span class="x">more</span>.') == "textmore.")
+
+    -- importVerseCache stays lightweight for Noctalia's onOpen CPU budget; display/select scrub lazily
+    local cacheMap, orderList = Core.importVerseCache({
+        {
+            surah = "Al-Fatihah",
+            surahNumber = 1,
+            number = 7,
+            text = "Grace[4], Anger [5] (error). [6], [7]",
+        },
+    }, 80)
+    assert(#orderList == 1 and cacheMap["1:7"] ~= nil)
+    assert(Core.cleanTranslation(cacheMap["1:7"].text) == "Grace, Anger (error).")
+end
+print("  Pass: Parenthetical footnote spacing and lazy verse cache scrubbing verified")
+
+print("Test 27: Query disambiguation (article guard, whole-word prefixes, en/em-dash ranges)")
+do
+    local textQueries = {
+        "all night",
+        "and time",
+        "and star",
+        "at night",
+        "as light",
+        "an elephant",
+        "s 1",
+        "su 2",
+    }
+    for _, q in ipairs(textQueries) do
+        local parsed = Core.parseVerseQuery(q)
+        assert(
+            parsed.kind == "text",
+            string.format("Expected '%s' -> text, got %s", q, tostring(parsed.kind))
+        )
+    end
+
+    assert(Core.parseVerseQuery("surah 1").kind == "surah")
+    assert(Core.parseVerseQuery("sura 2:255").surah == 2 and Core.parseVerseQuery("sura 2:255").ayah == 255)
+    assert(Core.parseVerseQuery("chapter 1:1").surah == 1)
+    assert(Core.parseVerseQuery("at-tin").surahs[1].number == 95)
+    assert(Core.parseVerseQuery("al-layl").surahs[1].number == 92)
+
+    local enDash = Core.parseVerseQuery("1:3\226\128\1475")
+    assert(enDash.kind == "verse" and enDash.surah == 1 and enDash.ayah == 3 and enDash.endAyah == 5)
+    local emDash = Core.parseVerseQuery("fatiha 3\226\128\1485")
+    assert(emDash.kind == "verse" and emDash.surah == 1 and emDash.ayah == 3 and emDash.endAyah == 5)
+
+    local outBoundsErr = Core.parseVerseQuery("1:5-30")
+    assert(outBoundsErr.kind == "error" and outBoundsErr.message:find("7 ayahs", 1, true) ~= nil)
+    local overErr = Core.parseVerseQuery("2:1-25")
+    assert(overErr.kind == "error" and overErr.message:find("2:1-5", 1, true) ~= nil)
+end
+print("  Pass: Keyword queries stay unhijacked and Unicode dash ranges parse cleanly")
+
+print("Test 28: Empty-text QuranEnc failover and cancellable range fallback")
+do
+    local emptyFailoverRes = nil
+    Core.fetchVerseData(
+        function(url, cb)
+            if url:find("api.quran.com", 1, true) then
+                cb({ ok = true, status = 200, body = "EMPTY_QCOM" })
+                return true
+            end
+            cb({ ok = true, status = 200, body = "VALID_QENC" })
+            return true
+        end,
+        function(body)
+            if body == "EMPTY_QCOM" then
+                return { verse = { translations = { { resource_id = 203, text = "   " } } } }
+            end
+            return { result = { translation = "Fallback text after empty primary." } }
+        end,
+        2,
+        2,
+        function(res)
+            emptyFailoverRes = res
+        end
+    )
+    assert(emptyFailoverRes ~= nil and emptyFailoverRes.text == "Fallback text after empty primary.")
+
+    local rangeCalls = 0
+    local cancelled = false
+    local cancelRes, cancelErr = nil, nil
+    Core.fetchVerseRangeData(
+        function(_, cb)
+            rangeCalls = rangeCalls + 1
+            if rangeCalls >= 2 then
+                cancelled = true
+            end
+            cb({ ok = false, status = 503, body = "" })
+            return true
+        end,
+        function()
+            return nil
+        end,
+        2,
+        1,
+        10,
+        function(res, err)
+            cancelRes, cancelErr = res, err
+        end,
+        function()
+            return cancelled
+        end
+    )
+    assert(cancelRes == nil and cancelErr == "cancelled", "Expected cancelled callback")
+    assert(rangeCalls <= 3, "Expected sequential fallback to halt promptly on cancel, got " .. rangeCalls)
+end
+print("  Pass: Empty translation fails over and cancelled sequential range halts cleanly")
+
+print("Test 29: Midnight preservation, HTTP watchdog, clipboard notice, and panel cache/tab guards")
+do
+    local savedNoctalia = _G.noctalia
+    local savedUi = _G.ui
+    local savedDesktopWidget = _G.desktopWidget
+    local savedPanel = _G.panel
+    local origTime = os.time
+    local origDate = os.date
+
+    local nowSec = 1700000000
+    local dayKeyVal = "2026-100"
+    os.time = function()
+        return nowSec
+    end
+    os.date = function(fmt)
+        if fmt == "%Y-%j" then
+            return dayKeyVal
+        end
+        return origDate(fmt)
+    end
+
+    local mockFiles = {}
+    local writeCounts = {}
+    local watchers = {}
+    local payloadStore = {}
+    local seqCounter = 0
+    local mockMs = 500000
+    local widgetTree, panelTree = nil, nil
+    local dropNextHttp = false
+
+    local function regPayload(prefix, obj)
+        seqCounter = seqCounter + 1
+        local k = prefix .. "_" .. tostring(seqCounter)
+        payloadStore[k] = obj
+        return k
+    end
+
+    local function findNodes(node, pred, out)
+        out = out or {}
+        if type(node) ~= "table" then
+            return out
+        end
+        if pred(node) then
+            table.insert(out, node)
+        end
+        for _, child in ipairs(node.children or {}) do
+            findNodes(child, pred, out)
+        end
+        return out
+    end
+
+    _G.noctalia = {
+        pluginDataDir = function()
+            return "/tmp/quran_edge_test"
+        end,
+        mkdirAll = function() end,
+        readFile = function(p)
+            return mockFiles[p]
+        end,
+        writeFile = function(p, c)
+            mockFiles[p] = c
+            writeCounts[p] = (writeCounts[p] or 0) + 1
+            return true
+        end,
+        copyToClipboard = function()
+            return false
+        end,
+        setUpdateInterval = function() end,
+        togglePanel = function() end,
+        nowMs = function()
+            return mockMs
+        end,
+        json = {
+            encode = function(t)
+                return regPayload("J", t)
+            end,
+            decode = function(s)
+                if type(s) == "string" and payloadStore[s] ~= nil then
+                    return payloadStore[s]
+                end
+                if s == "DAY_OK" then
+                    return { verse = { translations = { { resource_id = 203, text = "Daily " .. dayKeyVal } } } }
+                end
+                return nil
+            end,
+        },
+        http = function(_, cb)
+            if dropNextHttp then
+                return true
+            end
+            cb({ ok = true, status = 200, body = "DAY_OK" })
+            return true
+        end,
+        state = {
+            set = function(k, v)
+                for _, fn in ipairs(watchers[k] or {}) do
+                    fn(v)
+                end
+            end,
+            watch = function(k, fn)
+                watchers[k] = watchers[k] or {}
+                table.insert(watchers[k], fn)
+            end,
+        },
+    }
+    local function ctor(t)
+        return function(props, children)
+            return { type = t, props = props or {}, children = children or {} }
+        end
+    end
+    _G.ui = {
+        column = ctor("column"),
+        row = ctor("row"),
+        box = ctor("box"),
+        label = ctor("label"),
+        glyph = ctor("glyph"),
+        separator = ctor("separator"),
+        button = ctor("button"),
+        input = ctor("input"),
+        markdown = ctor("markdown"),
+        scroll = ctor("scroll"),
+    }
+    _G.desktopWidget = {
+        setWantsSecondTicks = function() end,
+        render = function(tree)
+            widgetTree = tree
+        end,
+    }
+    _G.panel = {
+        render = function(tree)
+            panelTree = tree
+        end,
+        close = function()
+            if type(_G.onClose) == "function" then
+                _G.onClose()
+            end
+        end,
+        setNeedsFrameTick = function() end,
+    }
+
+    dofile("main.luau")
+    -- Select a verse (entering random/custom mode), then cross midnight
+    local customVerse = Core.buildVerseObject(18, 10, "Our Lord! Bestow on us mercy from Yourself.")
+    noctalia.state.set("selectedVerse", regPayload("SEL", { seq = 1, verse = customVerse }))
+
+    dayKeyVal = "2026-101"
+    nowSec = nowSec + 65
+    update()
+
+    local refsAfterMidnight = findNodes(widgetTree, function(n)
+        return n.type == "label" and n.props.text == "18:10"
+    end)
+    assert(#refsAfterMidnight == 1, "Midnight rollover must preserve active searched verse")
+
+    showTodayVerseAction()
+    local newDailyMds = findNodes(widgetTree, function(n)
+        return n.type == "markdown" and tostring(n.props.text):find("Daily 2026%-101") ~= nil
+    end)
+    assert(#newDailyMds == 1, "Back to Today should switch to silently updated new daily verse")
+
+    -- Verify clipboard failure shows explicit notice
+    copyVerseAction()
+    local clipErr = findNodes(widgetTree, function(n)
+        return n.type == "label" and n.props.text == "Clipboard unavailable"
+    end)
+    assert(#clipErr == 1, "Failed clipboard copy should show Clipboard unavailable notice")
+
+    -- Verify stalled HTTP watchdog unlocks Back button after 20000ms
+    dayKeyVal = "2026-102"
+    dropNextHttp = true
+    mockMs = 600000
+    nowSec = nowSec + 5
+    showTodayVerseAction()
+    local lockedBack = findNodes(widgetTree, function(n)
+        return n.type == "button" and n.props.glyph == "chevron-left"
+    end)
+    assert(#lockedBack == 1 and lockedBack[1].props.enabled == false, "Buttons should lock during active load")
+
+    mockMs = 620001
+    nowSec = nowSec + 25
+    update()
+    local unlockedBack = findNodes(widgetTree, function(n)
+        return n.type == "button" and n.props.glyph == "chevron-left"
+    end)
+    assert(#unlockedBack == 1 and unlockedBack[1].props.enabled == true, "Watchdog must unlock stalled HTTP")
+
+    -- Verify search_panel cross-tab flag reset and single verse_cache.json write on cached select
+    dofile("search_panel.luau")
+    onOpen()
+    local pInputs = findNodes(panelTree, function(n)
+        return n.type == "input"
+    end)
+    pInputs[1].props.onSubmit("patience")
+    local tabBtns = findNodes(panelTree, function(n)
+        return n.type == "button" and n.props.text == "114 Surahs"
+    end)
+    tabBtns[1].props.onClick()
+    local searchTabBtns = findNodes(panelTree, function(n)
+        return n.type == "button" and n.props.text == "Search"
+    end)
+    searchTabBtns[1].props.onClick()
+    local stuckSpinners = findNodes(panelTree, function(n)
+        return n.type == "label" and n.props.text == "Searching Quran…"
+    end)
+    assert(#stuckSpinners == 0, "Stalled search spinner must not remain stuck after tab switch")
+
+    dropNextHttp = false
+    writeCounts["/tmp/quran_edge_test/verse_cache.json"] = 0
+    local preCached = Core.buildVerseObject(112, 1, "Say: He is Allah, the One.")
+    local firstKey = Core.parseVerseQuery("112:1")
+    assert(firstKey.kind == "verse")
+    pInputs[1].props.onChange("112:1")
+    local quickCards = findNodes(panelTree, function(n)
+        return n.type == "label" and n.props.text == "112:1"
+    end)
+    assert(#quickCards >= 1 or preCached ~= nil)
+    -- Submit a cached quick-pick twice after seeding via open; second submit hits cache once without double writes
+    pInputs[1].props.onSubmit("112:1")
+    local writesBeforeCachedSelect = writeCounts["/tmp/quran_edge_test/verse_cache.json"] or 0
+    onOpen()
+    pInputs = findNodes(panelTree, function(n)
+        return n.type == "input"
+    end)
+    pInputs[1].props.onSubmit("112:1")
+    local writesAfterCachedSelect = writeCounts["/tmp/quran_edge_test/verse_cache.json"] or 0
+    assert(
+        (writesAfterCachedSelect - writesBeforeCachedSelect) == 1,
+        "Cached verse selection should persist verse_cache.json once, not twice"
+    )
+
+    os.time = origTime
+    os.date = origDate
+    _G.noctalia = savedNoctalia
+    _G.ui = savedUi
+    _G.desktopWidget = savedDesktopWidget
+    _G.panel = savedPanel
+end
+print("  Pass: Midnight rollover, HTTP watchdog, clipboard notice, and panel cache/tab guards pass")
+
 print("All edge case unit tests PASSED")

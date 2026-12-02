@@ -101,9 +101,40 @@ for asset in "${REQUIRED_ASSETS[@]}"; do
     fi
 done
 
-# 1. Setup local catalog directory from plugin.toml metadata
+# 1. Setup local catalog directory from plugin.toml metadata (preserving other local plugins)
 mkdir -p "${LOCAL_SOURCE}"
-cat << EOF > "${LOCAL_SOURCE}/catalog.toml"
+EXISTING_CATALOG=""
+if [ -f "${LOCAL_SOURCE}/catalog.toml" ]; then
+    EXISTING_CATALOG="$(awk -v target_id="${PLUGIN_ID}" '
+        function flush_block() {
+            sub(/\n+$/, "", block)
+            if (block != "" && block_id != target_id) {
+                if (out != "") out = out "\n\n"
+                out = out block
+            }
+            block = ""; block_id = ""
+        }
+        /^[[:space:]]*\[\[plugin\]\]/ { flush_block() }
+        {
+            if (block != "" || $0 ~ /^[[:space:]]*\[\[plugin\]\]/) {
+                block = (block == "") ? $0 : (block "\n" $0)
+                if ($0 ~ /^[[:space:]]*id[[:space:]]*=/) {
+                    idv = $0
+                    sub(/^[^=]*=[[:space:]]*"?/, "", idv)
+                    sub(/"?[[:space:]]*$/, "", idv)
+                    block_id = idv
+                }
+            }
+        }
+        END { flush_block(); printf "%s", out }
+    ' "${LOCAL_SOURCE}/catalog.toml")"
+fi
+
+{
+    if [ -n "${EXISTING_CATALOG}" ]; then
+        printf "%s\n\n" "${EXISTING_CATALOG}"
+    fi
+    cat << EOF
 [[plugin]]
 id = "${PLUGIN_ID}"
 name = "${PLUGIN_NAME}"
@@ -115,6 +146,7 @@ description = "${PLUGIN_DESC}"
 plugin_api = ${PLUGIN_API}
 tags = ${PLUGIN_TAGS}
 EOF
+} > "${LOCAL_SOURCE}/catalog.toml"
 
 # 2. Install release assets into the catalog
 TARGET_REAL=""

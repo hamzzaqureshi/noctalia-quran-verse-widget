@@ -46,11 +46,17 @@ function M.parseQuranComVerseResponse(decoded, surah, ayah)
             break
         end
     end
+    if Text.trim(transText) == "" then
+        return nil
+    end
     return Text.buildVerseObject(surah, ayah, transText)
 end
 
 function M.parseQuranEncVerseResponse(decoded, surah, ayah)
     if decoded == nil or decoded.result == nil or decoded.result.translation == nil then
+        return nil
+    end
+    if Text.trim(decoded.result.translation) == "" then
         return nil
     end
     return Text.buildVerseObject(surah, ayah, decoded.result.translation)
@@ -199,12 +205,20 @@ function M.fetchSurahAyahsApi(httpGetFn, jsonDecodeFn, surah, page, perPage, cal
     end, callback)
 end
 
-function M.fetchVerseRangeData(httpGetFn, jsonDecodeFn, surah, startAyah, endAyah, callback)
+function M.fetchVerseRangeData(httpGetFn, jsonDecodeFn, surah, startAyah, endAyah, callback, shouldCancelFn)
+    local function isCancelled()
+        return shouldCancelFn ~= nil and shouldCancelFn() == true
+    end
+
     local sNum = tonumber(surah) or 1
     local sAyah = tonumber(startAyah) or 1
     local eAyah = tonumber(endAyah) or sAyah
     if eAyah <= sAyah then
         M.fetchVerseData(httpGetFn, jsonDecodeFn, sNum, sAyah, function(v, err)
+            if isCancelled() then
+                callback(nil, "cancelled")
+                return
+            end
             if v ~= nil then
                 callback({ combined = v, items = { v } }, nil)
             else
@@ -217,12 +231,20 @@ function M.fetchVerseRangeData(httpGetFn, jsonDecodeFn, surah, startAyah, endAya
     local function fallbackSequential()
         local collected = {}
         local function fetchNext(curAyah)
+            if isCancelled() then
+                callback(nil, "cancelled")
+                return
+            end
             if curAyah > eAyah then
                 local combined = Text.buildVerseRangeObject(sNum, sAyah, eAyah, collected)
                 callback({ combined = combined, items = collected }, nil)
                 return
             end
             M.fetchVerseData(httpGetFn, jsonDecodeFn, sNum, curAyah, function(v, err)
+                if isCancelled() then
+                    callback(nil, "cancelled")
+                    return
+                end
                 if v == nil then
                     callback(nil, err)
                     return
@@ -242,6 +264,10 @@ function M.fetchVerseRangeData(httpGetFn, jsonDecodeFn, surah, startAyah, endAya
         eAyah
     )
     local started = httpGetFn(url, function(res)
+        if isCancelled() then
+            callback(nil, "cancelled")
+            return
+        end
         if isHttpSuccess(res) then
             local parsed = M.parseChapterResponse(safeJsonDecode(jsonDecodeFn, res.body), sNum)
             if parsed ~= nil and parsed.results ~= nil and #parsed.results > 0 then
@@ -261,7 +287,11 @@ function M.fetchVerseRangeData(httpGetFn, jsonDecodeFn, surah, startAyah, endAya
         fallbackSequential()
     end)
     if not started then
-        fallbackSequential()
+        if isCancelled() then
+            callback(nil, "cancelled")
+        else
+            fallbackSequential()
+        end
     end
 end
 

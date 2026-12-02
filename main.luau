@@ -10,6 +10,7 @@ local FETCH_DEBOUNCE = 30
 local REFRESH_COOLDOWN = 1
 local ERROR_RETRY_AFTER = 90
 local NOTICE_MS = 1500
+local LOADING_TIMEOUT_MS = 20000
 local WIDTH, HEIGHT = 420, 260
 local INNER_WIDTH = WIDTH - 28
 local SEARCH_PANEL_ID = "hamzzaqureshi/quran-verse:search"
@@ -31,6 +32,7 @@ local verse = nil
 local todayVerse = nil
 local isRandomMode = false
 local loading = false
+local loadingSinceMs = nil
 local cachedDay = nil
 local lastFetchClock = nil
 local lastPollClock = nil
@@ -208,8 +210,10 @@ function copyVerseAction()
     local formatted = string.format("“%s”\n— %s", clean, citation)
     if noctalia.copyToClipboard ~= nil and noctalia.copyToClipboard(formatted, "text/plain") then
         setNotice("Verse & citation copied")
-        render()
+    else
+        setNotice("Clipboard unavailable")
     end
+    render()
 end
 
 -- Instant 0ms refresh handler: consumes pre-fetched verse if available
@@ -342,17 +346,34 @@ refillPrefetchPool = function()
     end)
 end
 
-local function fetchVerse(surah, ayah, isRandom, key)
+local function fetchVerse(surah, ayah, isRandom, key, preserveActive)
+    if preserveActive then
+        Core.fetchVerseData(httpGet, noctalia.json.decode, surah, ayah, function(verseData)
+            if verseData ~= nil and key == todayKey() then
+                todayVerse = verseData
+                cachedDay = key
+                isRandomMode = not isCurrentVerseToday()
+                saveVerse(key)
+                render()
+            end
+        end)
+        return
+    end
     if loading then
         return
     end
     loading = true
+    loadingSinceMs = Core.nowMs(noctalia)
     activeFetchSeq = activeFetchSeq + 1
     local reqSeq = activeFetchSeq
+    if noctalia.setUpdateInterval ~= nil and notice == nil then
+        noctalia.setUpdateInterval(5000)
+    end
     render()
 
     Core.fetchVerseData(httpGet, noctalia.json.decode, surah, ayah, function(verseData, err)
         loading = false
+        loadingSinceMs = nil
         if reqSeq ~= activeFetchSeq then
             render()
             return
@@ -368,9 +389,9 @@ local function fetchVerse(surah, ayah, isRandom, key)
     end)
 end
 
-fetchDailyVerse = function(key)
+fetchDailyVerse = function(key, preserveActive)
     local surah, ayah = Core.verseForDate(key)
-    fetchVerse(surah, ayah, false, key)
+    fetchVerse(surah, ayah, false, key, preserveActive)
 end
 
 local function makeButton(glyph, tip, fn, enabledOverride)
@@ -647,11 +668,20 @@ function update()
     local nowSec = os.time()
     local nowMs = Core.nowMs(noctalia)
 
+    if loading and loadingSinceMs ~= nil and (nowMs - loadingSinceMs) >= LOADING_TIMEOUT_MS then
+        loading = false
+        loadingSinceMs = nil
+        activeFetchSeq = activeFetchSeq + 1
+        errorKind = "network"
+        lastErrorTime = nowSec
+        render()
+    end
+
     if notice ~= nil then
         if nowMs >= (noticeUntil or 0) then
             clearNotice()
             if noctalia.setUpdateInterval ~= nil then
-                noctalia.setUpdateInterval(30000)
+                noctalia.setUpdateInterval(loading and 5000 or 30000)
             end
             if not manualPending and (nowSec - (lastPollClock or 0)) < 60 then
                 render()
@@ -665,7 +695,7 @@ function update()
             return
         end
     elseif noctalia.setUpdateInterval ~= nil then
-        noctalia.setUpdateInterval(30000)
+        noctalia.setUpdateInterval(loading and 5000 or 30000)
     end
 
     local manual = manualPending
@@ -715,8 +745,11 @@ function update()
     end
 
     if (not cacheValid) and timingOk and not backoffActive then
-        isRandomMode = false
-        fetchDailyVerse(key)
+        local preserveActive = (verse ~= nil and isRandomMode)
+        if not preserveActive then
+            isRandomMode = false
+        end
+        fetchDailyVerse(key, preserveActive)
     else
         refillPrefetchPool()
         render()

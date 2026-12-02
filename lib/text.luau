@@ -133,8 +133,25 @@ function M.cleanTranslation(text)
         return ""
     end
     local s = tostring(text)
+    if s:find("\1", 1, true) ~= nil then
+        s = s:gsub("\1", "")
+    end
     if s:find("<", 1, true) ~= nil then
-        s = s:gsub("<sup[^>]*>.-</sup>", ""):gsub("<[^>]+>", "")
+        s = s:gsub("<sup[^>]*>.-</sup>", "\1"):gsub("<[^>]+>", "")
+    end
+    if s:find("[", 1, true) ~= nil then
+        s = s:gsub("%[%s*%d+%s*%]", "\1")
+    end
+    if s:find("\1", 1, true) ~= nil then
+        -- Merge consecutive footnote markers separated only by whitespace/commas (e.g. ". [6], [7]").
+        while s:find("\1[%s,]*\1") ~= nil do
+            s = s:gsub("\1[%s,]*\1", "\1")
+        end
+        s = s:gsub("([%.%!%?%;%:])%s*\1%s*,", "%1")
+        s = s:gsub("%s*\1%s*([,;%!%?%.])", "%1")
+        -- Preserve spacing when a footnote sat tightly between a word and "(" (e.g. 4:125).
+        s = s:gsub("([%w\128-\255])%s*\1%s*([%w\128-\255%(])", "%1 %2")
+        s = s:gsub("\1", "")
     end
     s = s:gsub("^%d+%.%s*", "")
     if s:find("%s%s") ~= nil or s:find("[\t\r\n]") ~= nil then
@@ -147,8 +164,7 @@ function M.highlightSearchSnippet(text)
     if text == nil then
         return ""
     end
-    local s = tostring(text):gsub("<sup[^>]*>.-</sup>", "")
-    s = s:gsub("<em>(.-)</em>", "**%1**")
+    local s = tostring(text):gsub("<em>(.-)</em>", "**%1**")
     return M.cleanTranslation(s)
 end
 

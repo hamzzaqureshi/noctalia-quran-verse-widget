@@ -79,10 +79,35 @@ function M.normalizeSearchText(s)
     return Text.trim(norm)
 end
 
+local ARABIC_ARTICLES = {
+    al = true,
+    an = true,
+    ar = true,
+    as = true,
+    at = true,
+    ad = true,
+    az = true,
+    ash = true,
+    adh = true,
+}
+
+local AMBIGUOUS_EN_ARTICLES = {
+    an = true,
+    as = true,
+    at = true,
+}
+
+local function normalizeRangeDashes(s)
+    -- Replace UTF-8 en-dash (U+2013) and em-dash (U+2014) with ASCII "-" for verse ranges.
+    return s:gsub("\226\128\147", "-"):gsub("\226\128\148", "-")
+end
+
 local function stripLeadingPrefix(norm)
     local s = norm:gsub("^surah%s+", ""):gsub("^sura%s+", ""):gsub("^chapter%s+", "")
-    local noArticle = s:gsub("^a[lndrshzt]+%s+", "")
-    return s, noArticle
+    local head, rest = s:match("^(%a+)%s+(.+)$")
+    local noArticle = (head ~= nil and ARABIC_ARTICLES[head]) and rest or s
+    local aliasKey = (head == "al") and rest or s
+    return s, noArticle, aliasKey, head
 end
 
 local function phoneticFold(s)
@@ -182,7 +207,7 @@ function M.matchSurahs(rawQuery, limit)
     if qNorm == "" then
         return {}
     end
-    local qClean, qNoArt = stripLeadingPrefix(qNorm)
+    local qClean, qNoArt, qAliasKey, qHead = stripLeadingPrefix(qNorm)
     local qCompact = qNoArt:gsub(" ", "")
     local qPhonetic = phoneticFold(qNoArt)
 
@@ -202,12 +227,19 @@ function M.matchSurahs(rawQuery, limit)
         consider(numExact, 120)
     end
 
-    local aliasNum = Catalog.SURAH_ALIASES[qClean] or Catalog.SURAH_ALIASES[qNoArt]
+    local aliasNum = Catalog.SURAH_ALIASES[qClean] or Catalog.SURAH_ALIASES[qAliasKey]
+    if aliasNum == nil and qHead ~= nil and ARABIC_ARTICLES[qHead] and not AMBIGUOUS_EN_ARTICLES[qHead] then
+        aliasNum = Catalog.SURAH_ALIASES[qNoArt]
+    end
     if aliasNum ~= nil then
         consider(aliasNum, 96)
     else
+        local aliasNeedle = (qHead == "al") and qNoArt or qClean
+        if qHead ~= nil and ARABIC_ARTICLES[qHead] and not AMBIGUOUS_EN_ARTICLES[qHead] then
+            aliasNeedle = qNoArt
+        end
         for alias, sNum in pairs(Catalog.SURAH_ALIASES) do
-            if #qNoArt >= 3 and alias:sub(1, #qNoArt) == qNoArt then
+            if #aliasNeedle >= 3 and alias:sub(1, #aliasNeedle) == aliasNeedle then
                 consider(sNum, 80)
             end
         end
@@ -215,7 +247,13 @@ function M.matchSurahs(rawQuery, limit)
 
     local idx = getSurahIndex()
     for i = 1, 114 do
-        consider(i, scoreSurahCandidate(idx[i], qClean, qNoArt, qCompact, qPhonetic))
+        -- Guard English prepositions ("an ", "as ", "at ") from matching stripped Surah names.
+        local candNoArt = (qHead ~= nil and AMBIGUOUS_EN_ARTICLES[qHead]) and qClean or qNoArt
+        local candCompact = (qHead ~= nil and AMBIGUOUS_EN_ARTICLES[qHead]) and qClean:gsub(" ", "") or qCompact
+        local candPhonetic = (qHead ~= nil and AMBIGUOUS_EN_ARTICLES[qHead])
+                and phoneticFold(qClean)
+            or qPhonetic
+        consider(i, scoreSurahCandidate(idx[i], qClean, candNoArt, candCompact, candPhonetic))
     end
 
     local results = {}
@@ -279,14 +317,16 @@ local function validateVerseRef(surahNum, ayahNum, endAyahNum, aliasLabel, surah
             }
         end
         if (endAyahNum - ayahNum + 1) > Catalog.MAX_VERSE_RANGE then
+            local exampleEnd = math.min(maxAyah, ayahNum + 4)
+            local exampleStart = math.max(1, math.min(ayahNum, exampleEnd - 2))
             return {
                 kind = "error",
                 message = string.format(
                     "Range is limited to %d ayahs at a time (e.g. %d:%d-%d).",
                     Catalog.MAX_VERSE_RANGE,
                     surahNum,
-                    ayahNum,
-                    ayahNum + 4
+                    exampleStart,
+                    exampleEnd
                 ),
             }
         end
@@ -444,7 +484,9 @@ function M.parseVerseQuery(rawQuery)
     end
 
     -- 2. Numeric reference or range: 73:19, 1:3-5, 73 19, 73.19, 73/19, surah 1 ayah 3-5
-    local cleanNumRef = trimmed:gsub("^[sS][uU]?[rR]?[aA]?[hH]?%s*", "")
+    local refText = normalizeRangeDashes(trimmed)
+    local cleanNumRef = refText:gsub("^[cC][hH][aA][pP][tT][eE][rR]%s*", "")
+    cleanNumRef = cleanNumRef:gsub("^[sS][uU][rR][aA][hH]?%s*", "")
     local sStr, aStr, eStr, endPos =
         cleanNumRef:match("^(%d+)[:/%.,%s]+[aA]?[yY]?[aA]?[hH]?%s*(%d+)%s*%-%s*(%d+)()")
     if sStr ~= nil and endPos == #cleanNumRef + 1 then
@@ -456,7 +498,7 @@ function M.parseVerseQuery(rawQuery)
     end
 
     -- 2b. "<Surah name> S:A" or "<Surah name> S:A-B" e.g. "Baqarah 2:255-257"
-    local tS, tA, tE = parseTrailingColonRef(trimmed)
+    local tS, tA, tE = parseTrailingColonRef(refText)
     if tS ~= nil and tA ~= nil then
         return validateVerseRef(tS, tA, tE)
     end
@@ -482,7 +524,7 @@ function M.parseVerseQuery(rawQuery)
     end
 
     -- 4. "<Surah name or alias> <ayah>" or "<Surah> <start>-<end>" e.g. "fatiha 3-5", "Baqarah 255"
-    local prefixPart, tailStart, tailEnd = parseTrailingSurahAyah(trimmed)
+    local prefixPart, tailStart, tailEnd = parseTrailingSurahAyah(refText)
     if prefixPart ~= nil and tailStart ~= nil then
         local surahMatches = M.matchSurahs(prefixPart, 4)
         if #surahMatches > 0 and surahMatches[1].score >= 60 then
