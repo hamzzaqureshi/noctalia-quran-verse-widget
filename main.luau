@@ -9,8 +9,9 @@ local Core = require("./quran_core.luau")
 local FETCH_DEBOUNCE = 30
 local REFRESH_COOLDOWN = 1
 local ERROR_RETRY_AFTER = 90
-local NOTICE_SECONDS = 1.5
+local NOTICE_MS = 1500
 local WIDTH, HEIGHT = 420, 260
+local INNER_WIDTH = WIDTH - 28
 local SEARCH_PANEL_ID = "hamzzaqureshi/quran-verse:search"
 
 math.randomseed(os.time())
@@ -41,6 +42,7 @@ local manualPending = false
 local dataFile = nil
 local lastHandledSearchSeq = nil
 local lastHandledLoadingSeq = nil
+local activeFetchSeq = 0
 
 local history = Core.createHistory(50)
 
@@ -66,65 +68,109 @@ local function todayKey()
 end
 
 local function isCurrentVerseToday()
-    if verse == nil or todayVerse == nil then return false end
-    return verse.surahNumber == todayVerse.surahNumber and verse.number == todayVerse.number and verse.endNumber == nil
+    if verse == nil or todayVerse == nil then
+        return false
+    end
+    return verse.surahNumber == todayVerse.surahNumber
+        and verse.number == todayVerse.number
+        and verse.endNumber == todayVerse.endNumber
+end
+
+local function applyOfflineFallback()
+    if verse == nil then
+        verse = DEFAULT_OFFLINE_VERSE
+        todayVerse = DEFAULT_OFFLINE_VERSE
+        Core.historyPush(history, verse)
+    end
+end
+
+local function formatBodyText(v)
+    if v == nil then
+        return ""
+    end
+    local isRange = (v.endNumber ~= nil and v.endNumber > (v.number or 1))
+    local rawText = tostring(v.text or "")
+    if isRange then
+        rawText = rawText:gsub(" %((%d+)%) ", "\n(%1) ")
+        return Core.cleanVerseLines(rawText)
+    end
+    return Core.cleanTranslation(rawText)
+end
+
+local function classifyFetchError(err)
+    local st = tonumber(err)
+    if st == 429 then
+        return "http429"
+    elseif st == 503 then
+        return "http503"
+    elseif st ~= nil and st > 0 then
+        return "http"
+    end
+    local key = tostring(err or "")
+    if ERROR_TEXTS[key] ~= nil then
+        return key
+    end
+    return "network"
 end
 
 local function saveVerse(key)
-    if dataFile == nil or verse == nil then return end
-    local dir = noctalia.pluginDataDir()
-    if dir ~= nil and noctalia.mkdirAll ~= nil then
-        noctalia.mkdirAll(dir)
+    if dataFile == nil or verse == nil then
+        return false
     end
-    local encoded = noctalia.json.encode({
-        day = key or cachedDay,
-        verse = verse,
-        todayVerse = todayVerse,
-        history = Core.exportHistory(history),
-    })
-    if encoded ~= nil then
-        noctalia.writeFile(dataFile, encoded)
+    local okPayload, payload = pcall(function()
+        return {
+            day = key or cachedDay,
+            verse = verse,
+            todayVerse = todayVerse,
+            history = Core.exportHistory(history),
+        }
+    end)
+    if not okPayload or payload == nil then
+        return false
     end
+    return Core.writeJsonFile(noctalia, dataFile, payload)
 end
 
 local function loadCachedVerse()
-    if dataFile == nil then return end
-    local raw = noctalia.readFile(dataFile)
-    if raw == nil then
-        if verse == nil then
-            verse = DEFAULT_OFFLINE_VERSE
-            todayVerse = DEFAULT_OFFLINE_VERSE
-            Core.historyPush(history, verse)
-        end
+    if dataFile == nil then
         return
     end
-    local decoded = noctalia.json.decode(raw)
-    if decoded == nil or decoded.verse == nil then
-        if verse == nil then
-            verse = DEFAULT_OFFLINE_VERSE
-            todayVerse = DEFAULT_OFFLINE_VERSE
-            Core.historyPush(history, verse)
-        end
+    local decoded = Core.readJsonFile(noctalia, dataFile)
+    if
+        type(decoded) ~= "table"
+        or type(decoded.verse) ~= "table"
+        or tonumber(decoded.verse.surahNumber) == nil
+        or tonumber(decoded.verse.number) == nil
+    then
+        applyOfflineFallback()
         return
     end
 
-    Core.importHistory(history, decoded.history)
+    local okHistory = pcall(Core.importHistory, history, decoded.history)
+    if not okHistory then
+        applyOfflineFallback()
+        return
+    end
+
     cachedDay = decoded.day
     if cachedDay == todayKey() then
-        todayVerse = decoded.todayVerse or decoded.verse
+        todayVerse = (type(decoded.todayVerse) == "table" and decoded.todayVerse) or decoded.verse
         verse = (history.index > 0 and history.items[history.index]) or decoded.verse
         isRandomMode = not isCurrentVerseToday()
     else
         verse = decoded.verse
         if history.index == 0 then
-            Core.historyPush(history, verse)
+            pcall(Core.historyPush, history, verse)
         end
     end
 end
 
 local function setNotice(text)
     notice = tostring(text)
-    noticeUntil = os.time() + NOTICE_SECONDS
+    noticeUntil = Core.nowMs(noctalia) + NOTICE_MS
+    if noctalia.setUpdateInterval ~= nil then
+        noctalia.setUpdateInterval(500)
+    end
 end
 
 local function clearNotice()
@@ -135,6 +181,7 @@ end
 local function consumeRandomFromPoolOrFetch()
     if #prefetchPool > 0 then
         local nextVerse = table.remove(prefetchPool, 1)
+        activeFetchSeq = activeFetchSeq + 1
         verse = nextVerse
         Core.historyPush(history, verse)
         isRandomMode = not isCurrentVerseToday()
@@ -153,12 +200,13 @@ end
 
 -- Global Action Handlers (invoked by UI callbacks)
 function copyVerseAction()
-    if verse == nil or verse.text == nil or tostring(verse.text) == "" then return end
-    local isRange = (verse.endNumber ~= nil and verse.endNumber > (verse.number or 1))
-    local clean = isRange and Core.cleanVerseLines(verse.text) or Core.cleanTranslation(verse.text)
+    local clean = formatBodyText(verse)
+    if clean == "" then
+        return
+    end
     local citation = Core.formatVerseCitation(verse)
     local formatted = string.format("“%s”\n— %s", clean, citation)
-    if noctalia.copyToClipboard(formatted, "text/plain") then
+    if noctalia.copyToClipboard ~= nil and noctalia.copyToClipboard(formatted, "text/plain") then
         setNotice("Verse & citation copied")
         render()
     end
@@ -166,14 +214,23 @@ end
 
 -- Instant 0ms refresh handler: consumes pre-fetched verse if available
 function manualRefreshAction()
+    if loading then
+        return
+    end
     clearNotice()
     consumeRandomFromPoolOrFetch()
 end
 
 function historyBackAction()
+    if loading then
+        return
+    end
     clearNotice()
     local prev = Core.historyBack(history)
-    if prev == nil then return end
+    if prev == nil then
+        return
+    end
+    activeFetchSeq = activeFetchSeq + 1
     verse = prev
     isRandomMode = not isCurrentVerseToday()
     errorKind = nil
@@ -182,10 +239,14 @@ function historyBackAction()
 end
 
 function historyNextAction()
+    if loading then
+        return
+    end
     clearNotice()
     if Core.historyCanForward(history) then
         local fwd = Core.historyForward(history)
         if fwd ~= nil then
+            activeFetchSeq = activeFetchSeq + 1
             verse = fwd
             isRandomMode = not isCurrentVerseToday()
             errorKind = nil
@@ -198,16 +259,28 @@ function historyNextAction()
 end
 
 function openSearchAction()
+    if loading then
+        return
+    end
+    local hadNotice = (notice ~= nil)
     clearNotice()
+    if hadNotice then
+        render()
+    end
     noctalia.togglePanel(SEARCH_PANEL_ID)
 end
 
 function showTodayVerseAction()
+    if loading then
+        return
+    end
     clearNotice()
-    if todayVerse ~= nil then
+    if todayVerse ~= nil and cachedDay == todayKey() then
+        activeFetchSeq = activeFetchSeq + 1
         verse = todayVerse
         Core.historyPush(history, verse)
         isRandomMode = false
+        errorKind = nil
         saveVerse()
         render()
     else
@@ -217,8 +290,17 @@ function showTodayVerseAction()
 end
 
 function openVerse()
-    if verse == nil or verse.url == nil or tostring(verse.url) == "" then return end
-    noctalia.runAsync({ "xdg-open", tostring(verse.url) }, nil)
+    if verse == nil then
+        return
+    end
+    if not Core.isSafeQuranUrl(verse.url) then
+        setNotice("Invalid verse URL")
+        render()
+        return
+    end
+    if noctalia.runAsync ~= nil then
+        noctalia.runAsync({ "xdg-open", tostring(verse.url) }, nil)
+    end
 end
 
 local function applyVerseSuccess(verseData, isRandom, key)
@@ -244,10 +326,12 @@ local httpGet = Core.makeHttpGet(noctalia.http)
 
 -- Asynchronously keeps 2 random verses in memory for instantaneous (0ms) clicks
 refillPrefetchPool = function()
-    if isPrefetching or #prefetchPool >= 2 then return end
+    if isPrefetching or #prefetchPool >= 2 then
+        return
+    end
     isPrefetching = true
     local randSurah, randAyah = Core.pickRandomVerse(verse and verse.surahNumber, verse and verse.number)
-    Core.fetchVerseData(httpGet, noctalia.json.decode, randSurah, randAyah, function(verseData, err)
+    Core.fetchVerseData(httpGet, noctalia.json.decode, randSurah, randAyah, function(verseData)
         isPrefetching = false
         if verseData ~= nil then
             table.insert(prefetchPool, verseData)
@@ -259,18 +343,25 @@ refillPrefetchPool = function()
 end
 
 local function fetchVerse(surah, ayah, isRandom, key)
-    if loading then return end
+    if loading then
+        return
+    end
     loading = true
+    activeFetchSeq = activeFetchSeq + 1
+    local reqSeq = activeFetchSeq
     render()
 
     Core.fetchVerseData(httpGet, noctalia.json.decode, surah, ayah, function(verseData, err)
         loading = false
+        if reqSeq ~= activeFetchSeq then
+            render()
+            return
+        end
         if verseData ~= nil then
             applyVerseSuccess(verseData, isRandom, key)
             refillPrefetchPool()
         else
-            local st = tonumber(err) or 0
-            errorKind = (st == 429 and "http429") or (st == 503 and "http503") or (st == 0 and "network") or tostring(err or "http")
+            errorKind = classifyFetchError(err)
             lastErrorTime = os.time()
             render()
         end
@@ -299,36 +390,84 @@ local function makeButton(glyph, tip, fn, enabledOverride)
     })
 end
 
+local function computeHeaderSizing(surahTitle, verseNumbers)
+    local refLen = verseNumbers ~= nil and #verseNumbers or 0
+    local refFontSize = (refLen >= 9 and 13) or (refLen >= 6 and 14) or 15
+    local refReserve = (refLen > 0) and (math.ceil(refLen * refFontSize * 0.68) + 12) or 0
+    local titleLen = #surahTitle
+    local titleFontSize
+    if titleLen <= 14 then
+        titleFontSize = (refLen >= 9 and 16) or 18
+    elseif titleLen <= 17 then
+        titleFontSize = (refLen >= 8 and 15) or 16
+    elseif refLen >= 7 then
+        titleFontSize = 14
+    else
+        titleFontSize = 15
+    end
+    local titleChrome = (refLen > 0) and 36 or 28
+    local titleMaxWidth = INNER_WIDTH - titleChrome - refReserve
+    if refLen > 0 and titleMaxWidth > 285 then
+        titleMaxWidth = 285
+    end
+    return titleFontSize, titleMaxWidth, refFontSize
+end
+
 render = function()
+    if notice ~= nil and Core.nowMs(noctalia) >= (noticeUntil or 0) then
+        clearNotice()
+    end
+
     local bodyContent
+    local hasVerseText = false
     if verse == nil then
-        local msg = loading and "Loading verse…" or (errorKind and ("Unable to load: " .. (ERROR_TEXTS[errorKind] or "unknown error")) or "Daily Quran verse")
+        local msg
+        if loading then
+            msg = "Loading daily verse…"
+        elseif errorKind ~= nil then
+            msg = "Unable to load: " .. (ERROR_TEXTS[errorKind] or "API error")
+        else
+            msg = "Waiting for daily verse…"
+        end
         bodyContent = ui.column({ flexGrow = 1, justify = "center", align = "center" }, {
             ui.label({ text = msg, fontSize = 15, color = "on_surface", maxWidth = 370 }),
         })
     else
-        local isRange = (verse.endNumber ~= nil and verse.endNumber > (verse.number or 1))
-        local rawText = isRange and tostring(verse.text or ""):gsub(" %((%d+)%) ", "\n(%1) ") or verse.text
-        local cleanText = isRange and Core.cleanVerseLines(rawText) or Core.cleanTranslation(rawText)
-        local mdNodes = {}
-        local lines = {}
-        for line in cleanText:gmatch("[^\n]+") do
-            table.insert(lines, line)
-        end
-        if #lines <= 1 then
-            table.insert(mdNodes, ui.markdown({ text = "**“" .. cleanText .. "”**", width = 352 }))
+        local cleanText = formatBodyText(verse)
+        if cleanText == "" then
+            bodyContent = ui.column({ flexGrow = 1, justify = "center", align = "center" }, {
+                ui.label({
+                    text = "Translation unavailable for this verse",
+                    fontSize = 14,
+                    color = "on_surface_variant",
+                    maxWidth = 370,
+                }),
+            })
         else
-            for idx, line in ipairs(lines) do
-                local prefix = (idx == 1) and "“" or ""
-                local suffix = (idx == #lines) and "”" or ""
-                table.insert(mdNodes, ui.markdown({ text = "**" .. prefix .. line .. suffix .. "**", width = 352 }))
+            hasVerseText = true
+            local mdNodes = {}
+            local lines = {}
+            for line in cleanText:gmatch("[^\n]+") do
+                table.insert(lines, line)
             end
+            if #lines <= 1 then
+                table.insert(mdNodes, ui.markdown({ text = "**“" .. cleanText .. "”**", width = 352 }))
+            else
+                for idx, line in ipairs(lines) do
+                    local prefix = (idx == 1) and "“" or ""
+                    local suffix = (idx == #lines) and "”" or ""
+                    table.insert(
+                        mdNodes,
+                        ui.markdown({ text = "**" .. prefix .. line .. suffix .. "**", width = 352 })
+                    )
+                end
+            end
+            bodyContent = ui.column({ onClick = "copyVerseAction", flexGrow = 1, align = "stretch" }, {
+                ui.scroll({ flexGrow = 1, align = "stretch" }, {
+                    ui.column({ gap = 6, align = "stretch" }, mdNodes),
+                }),
+            })
         end
-        bodyContent = ui.column({ onClick = "copyVerseAction", flexGrow = 1, align = "stretch" }, {
-            ui.scroll({ flexGrow = 1, align = "stretch" }, {
-                ui.column({ gap = 6, align = "stretch" }, mdNodes),
-            }),
-        })
     end
 
     local surahTitle = "DAILY QURAN VERSE"
@@ -337,7 +476,31 @@ render = function()
         surahTitle = "SURAH " .. string.upper(verse.surah or "")
         verseNumbers = Core.formatVerseRef(verse)
     end
-    local titleFontSize = (#surahTitle <= 14 and 18) or (#surahTitle <= 18 and 16) or 15
+    local titleFontSize, titleMaxWidth, refFontSize = computeHeaderSizing(surahTitle, verseNumbers)
+
+    local headerChildren = {
+        ui.row({ gap = 8, align = "center", flexGrow = 1 }, {
+            ui.glyph({ name = "book", size = 20, color = "primary" }),
+            ui.label({
+                text = surahTitle,
+                fontSize = titleFontSize,
+                fontWeight = "bold",
+                color = "primary",
+                maxWidth = titleMaxWidth,
+            }),
+        }),
+    }
+    if verseNumbers ~= nil then
+        table.insert(
+            headerChildren,
+            ui.label({
+                text = verseNumbers,
+                fontSize = refFontSize,
+                fontWeight = "bold",
+                color = "on_surface_variant",
+            })
+        )
+    end
 
     -- Consolidated single-row footer: status/attribution on the left, actions on the right
     local leftFooter
@@ -347,14 +510,7 @@ render = function()
             fontSize = 11,
             fontWeight = "bold",
             color = "primary",
-        })
-    elseif isRandomMode then
-        leftFooter = ui.button({
-            text = loading and "Refreshing…" or "Back to Today",
-            variant = "ghost",
-            controlSize = "sm",
-            onClick = "showTodayVerseAction",
-            tooltip = "Return to daily verse",
+            maxWidth = 175,
         })
     elseif loading then
         leftFooter = ui.label({
@@ -362,11 +518,20 @@ render = function()
             fontSize = 11,
             color = "primary",
         })
+    elseif isRandomMode then
+        leftFooter = ui.button({
+            text = "Back to Today",
+            variant = "ghost",
+            controlSize = "sm",
+            onClick = "showTodayVerseAction",
+            tooltip = "Return to daily verse",
+        })
     elseif errorKind ~= nil then
         leftFooter = ui.label({
-            text = (ERROR_TEXTS[errorKind] or "Error") .. " · cached",
+            text = (ERROR_TEXTS[errorKind] or "API error") .. " · cached",
             fontSize = 11,
             color = "on_surface_variant",
+            maxWidth = 175,
         })
     else
         leftFooter = ui.label({
@@ -390,27 +555,7 @@ render = function()
             },
             {
                 -- Header Row: Book Icon + SURAH <NAME> on left, citation on right
-                ui.row(
-                    { gap = 8, align = "center", justify = "space_between" },
-                    {
-                        ui.row({ gap = 8, align = "center", flexGrow = 1 }, {
-                            ui.glyph({ name = "book", size = 20, color = "primary" }),
-                            ui.label({
-                                text = surahTitle,
-                                fontSize = titleFontSize,
-                                fontWeight = "bold",
-                                color = "primary",
-                                maxWidth = 285,
-                            }),
-                        }),
-                        verseNumbers and ui.label({
-                            text = verseNumbers,
-                            fontSize = 15,
-                            fontWeight = "bold",
-                            color = "on_surface_variant",
-                        }),
-                    }
-                ),
+                ui.row({ gap = 8, align = "center", justify = "space_between" }, headerChildren),
 
                 ui.separator({ thickness = 1, color = "outline", spacing = 2 }),
 
@@ -420,23 +565,29 @@ render = function()
                 ui.separator({ thickness = 1, color = "outline", spacing = 2 }),
 
                 -- Consolidated Single Footer Row
-                ui.row(
-                    { align = "center", justify = "space_between" },
-                    {
-                        leftFooter,
-                        ui.row(
-                            { gap = 3, align = "center" },
-                            {
-                                makeButton("chevron-left", "Previous verse", "historyBackAction", Core.historyCanBack(history)),
-                                makeButton("chevron-right", "Next verse", "historyNextAction", true),
-                                makeButton("search", "Search any Surah or Ayah", "openSearchAction", true),
-                                makeButton("copy", "Copy verse and citation", "copyVerseAction"),
-                                makeButton("refresh", "Random verse", "manualRefreshAction"),
-                                ui.button({ text = "Open", variant = "secondary", controlSize = "sm", onClick = "openVerse", tooltip = "Open on Quran.com" }),
-                            }
+                ui.row({ align = "center", justify = "space_between" }, {
+                    leftFooter,
+                    ui.row({ gap = 3, align = "center" }, {
+                        makeButton(
+                            "chevron-left",
+                            "Previous verse",
+                            "historyBackAction",
+                            Core.historyCanBack(history)
                         ),
-                    }
-                ),
+                        makeButton("chevron-right", "Next verse", "historyNextAction", true),
+                        makeButton("search", "Search any Surah or Ayah", "openSearchAction", true),
+                        makeButton("copy", "Copy verse and citation", "copyVerseAction", hasVerseText),
+                        makeButton("refresh", "Random verse", "manualRefreshAction"),
+                        ui.button({
+                            text = "Open",
+                            variant = "secondary",
+                            controlSize = "sm",
+                            enabled = (verse ~= nil),
+                            onClick = "openVerse",
+                            tooltip = "Open on Quran.com",
+                        }),
+                    }),
+                }),
             }
         )
     )
@@ -445,12 +596,19 @@ end
 -- Receive verse selections from the Search panel
 if noctalia.state ~= nil and noctalia.state.watch ~= nil then
     noctalia.state.watch("selectedVerse", function(raw)
-        if raw == nil or raw == "" then return end
-        local payload = noctalia.json.decode(raw)
-        if payload == nil or payload.verse == nil then return end
-        if payload.seq ~= nil and payload.seq == lastHandledSearchSeq then return end
+        if raw == nil or raw == "" then
+            return
+        end
+        local ok, payload = pcall(noctalia.json.decode, raw)
+        if not ok or type(payload) ~= "table" or type(payload.verse) ~= "table" then
+            return
+        end
+        if payload.seq ~= nil and payload.seq == lastHandledSearchSeq then
+            return
+        end
         lastHandledSearchSeq = payload.seq
 
+        activeFetchSeq = activeFetchSeq + 1
         clearNotice()
         verse = payload.verse
         Core.historyPush(history, verse)
@@ -461,10 +619,16 @@ if noctalia.state ~= nil and noctalia.state.watch ~= nil then
     end)
 
     noctalia.state.watch("verseLoading", function(raw)
-        if raw == nil or raw == "" then return end
-        local payload = noctalia.json.decode(raw)
-        if payload == nil then return end
-        if payload.seq ~= nil and payload.seq == lastHandledLoadingSeq then return end
+        if raw == nil or raw == "" then
+            return
+        end
+        local ok, payload = pcall(noctalia.json.decode, raw)
+        if not ok or type(payload) ~= "table" then
+            return
+        end
+        if payload.seq ~= nil and payload.seq == lastHandledLoadingSeq then
+            return
+        end
         lastHandledLoadingSeq = payload.seq
 
         if payload.error ~= nil then
@@ -480,34 +644,44 @@ end
 desktopWidget.setWantsSecondTicks(true)
 
 function update()
-    local now = os.time()
+    local nowSec = os.time()
+    local nowMs = Core.nowMs(noctalia)
 
     if notice ~= nil then
-        noctalia.setUpdateInterval(1000)
-        if now >= (noticeUntil or 0) then
+        if nowMs >= (noticeUntil or 0) then
             clearNotice()
-            render()
+            if noctalia.setUpdateInterval ~= nil then
+                noctalia.setUpdateInterval(30000)
+            end
+            if not manualPending and (nowSec - (lastPollClock or 0)) < 60 then
+                render()
+                return
+            end
+        else
+            local remaining = (noticeUntil or nowMs) - nowMs
+            if noctalia.setUpdateInterval ~= nil then
+                noctalia.setUpdateInterval(math.max(100, math.min(500, remaining)))
+            end
+            return
         end
-        return
-    else
+    elseif noctalia.setUpdateInterval ~= nil then
         noctalia.setUpdateInterval(30000)
     end
 
     local manual = manualPending
-    if not manual and (now - (lastPollClock or 0)) < 60 then
+    if not manual and (nowSec - (lastPollClock or 0)) < 60 then
         return
     end
-    lastPollClock = now
+    lastPollClock = nowSec
 
     local key = todayKey()
 
     if dataFile == nil then
-        local dir = noctalia.pluginDataDir()
-        if dir == nil then
+        dataFile = Core.ensureDataPath(noctalia, dataFile, "verse.json")
+        if dataFile == nil then
             render()
             return
         end
-        dataFile = dir .. "/verse.json"
         loadCachedVerse()
     end
 
@@ -525,8 +699,8 @@ function update()
     end
 
     local minGap = manualPending and REFRESH_COOLDOWN or FETCH_DEBOUNCE
-    local timingOk = (lastFetchClock == nil) or ((now - lastFetchClock) >= minGap)
-    local backoffActive = (errorKind ~= nil and lastErrorTime ~= nil and (now - lastErrorTime) < ERROR_RETRY_AFTER)
+    local timingOk = (lastFetchClock == nil) or ((nowSec - lastFetchClock) >= minGap)
+    local backoffActive = (errorKind ~= nil and lastErrorTime ~= nil and (nowSec - lastErrorTime) < ERROR_RETRY_AFTER)
 
     if manualPending then
         manualPending = false

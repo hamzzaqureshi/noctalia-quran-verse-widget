@@ -15,7 +15,7 @@ if ! command -v noctalia &>/dev/null; then
     exit 1
 fi
 
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd -P)"
 MANIFEST="${SCRIPT_DIR}/plugin.toml"
 if [ ! -f "${MANIFEST}" ]; then
     echo -e "${RED}[ERROR] Missing plugin.toml in ${SCRIPT_DIR}.${RESET}" >&2
@@ -24,11 +24,14 @@ fi
 
 toml_val() {
     local key="$1"
-    awk -F' *= *' -v k="$key" '
+    awk -v k="$key" '
         /^\[/ { exit }
-        $1 == k {
-            val = $2
-            sub(/^"/, "", val); sub(/"$/, "", val)
+        $0 ~ "^[[:space:]]*" k "[[:space:]]*=" {
+            val = $0
+            sub(/^[^=]*=[[:space:]]*/, "", val)
+            sub(/[[:space:]]*$/, "", val)
+            sub(/^"/, "", val)
+            sub(/"$/, "", val)
             print val
             exit
         }
@@ -37,9 +40,15 @@ toml_val() {
 
 toml_raw() {
     local key="$1"
-    awk -F' *= *' -v k="$key" '
+    awk -v k="$key" '
         /^\[/ { exit }
-        $1 == k { print $2; exit }
+        $0 ~ "^[[:space:]]*" k "[[:space:]]*=" {
+            val = $0
+            sub(/^[^=]*=[[:space:]]*/, "", val)
+            sub(/[[:space:]]*$/, "", val)
+            print val
+            exit
+        }
     ' "${MANIFEST}"
 }
 
@@ -54,8 +63,43 @@ PLUGIN_DESC="$(toml_val description)"
 PLUGIN_API="$(toml_raw plugin_api)"
 PLUGIN_TAGS="$(toml_raw tags)"
 
+if [ -z "${PLUGIN_ID}" ] || [ -z "${PLUGIN_NAME}" ] || [ -z "${PLUGIN_VERSION}" ]; then
+    echo -e "${RED}[ERROR] Invalid plugin.toml metadata in ${MANIFEST}.${RESET}" >&2
+    exit 1
+fi
+
 LOCAL_SOURCE="${HOME}/.local/share/noctalia/sources/local-plugins"
 TARGET_DIR="${LOCAL_SOURCE}/${PLUGIN_SLUG}"
+
+REQUIRED_ASSETS=(
+    "plugin.toml"
+    "main.luau"
+    "search_panel.luau"
+    "quran_core.luau"
+    "lib"
+)
+
+RELEASE_ASSETS=(
+    "plugin.toml"
+    "main.luau"
+    "search_panel.luau"
+    "quran_core.luau"
+    "lib"
+    "assets"
+    "tests"
+    "thumbnail.webp"
+    "LICENSE"
+    "README.md"
+    "install.sh"
+    "uninstall.sh"
+)
+
+for asset in "${REQUIRED_ASSETS[@]}"; do
+    if [ ! -e "${SCRIPT_DIR}/${asset}" ]; then
+        echo -e "${RED}[ERROR] Missing required release asset: ${SCRIPT_DIR}/${asset}${RESET}" >&2
+        exit 1
+    fi
+done
 
 # 1. Setup local catalog directory from plugin.toml metadata
 mkdir -p "${LOCAL_SOURCE}"
@@ -72,16 +116,36 @@ plugin_api = ${PLUGIN_API}
 tags = ${PLUGIN_TAGS}
 EOF
 
-# 2. Install plugin files into the catalog
-if [ "${SCRIPT_DIR}" = "${TARGET_DIR}" ]; then
+# 2. Install release assets into the catalog
+TARGET_REAL=""
+if [ -d "${TARGET_DIR}" ] && [ ! -L "${TARGET_DIR}" ]; then
+    TARGET_REAL="$(cd "${TARGET_DIR}" && pwd -P)"
+fi
+
+if [ "${SCRIPT_DIR}" = "${TARGET_REAL}" ]; then
     echo -e "${GREEN}✓${RESET} Repository already installed at: ${CYAN}${TARGET_DIR}${RESET}"
 else
-    if [ -L "${TARGET_DIR}" ] || [ -d "${TARGET_DIR}" ]; then
+    if [ -L "${TARGET_DIR}" ] || { [ -e "${TARGET_DIR}" ] && [ ! -d "${TARGET_DIR}" ]; }; then
         rm -rf "${TARGET_DIR}"
+        mkdir -p "${TARGET_DIR}"
+    elif [ -d "${TARGET_DIR}" ] && [ -e "${TARGET_DIR}/.git" ]; then
+        echo -e "${CYAN}•${RESET} Preserving existing git repository in ${CYAN}${TARGET_DIR}/.git${RESET}"
+    elif [ -d "${TARGET_DIR}" ]; then
+        rm -rf "${TARGET_DIR}"
+        mkdir -p "${TARGET_DIR}"
+    else
+        mkdir -p "${TARGET_DIR}"
     fi
 
-    mkdir -p "${TARGET_DIR}"
-    cp -r "${SCRIPT_DIR}"/. "${TARGET_DIR}/"
+    for asset in "${RELEASE_ASSETS[@]}"; do
+        src="${SCRIPT_DIR}/${asset}"
+        dest="${TARGET_DIR}/${asset}"
+        rm -rf "${dest}"
+        if [ -e "${src}" ]; then
+            cp -a "${src}" "${dest}"
+        fi
+    done
+
     echo -e "${GREEN}✓${RESET} Installed plugin into catalog: ${CYAN}${TARGET_DIR}${RESET}"
 fi
 

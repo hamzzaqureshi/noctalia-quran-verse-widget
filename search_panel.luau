@@ -39,130 +39,224 @@ local activeSelectTarget = nil
 local recentVerses = {}
 local recentLoaded = false
 local recentFile = nil
+local widgetVerseFile = nil
 local chapterCache = {}
+
+-- O(1) LRU verse cache index (head = MRU, tail = LRU)
 local verseCache = {}
-local verseCacheOrder = {}
+local verseCacheNodes = {}
+local verseCacheHead = nil
+local verseCacheTail = nil
+local verseCacheCount = 0
 local verseCacheLoaded = false
 local verseCacheDirty = false
 local verseCacheFile = nil
+
 local inFlightFetches = {}
 local hoveredCardKey = nil
+local allSurahsCatalog = nil
+local lastSurahFilterKey = nil
+local lastSurahFilterList = nil
 
 local render -- forward declaration
 
-local function nowMs()
-    if noctalia.nowMs ~= nil then
-        return noctalia.nowMs()
-    end
-    return os.time() * 1000
-end
-
 local httpGet = Core.makeHttpGet(noctalia.http)
 
-local function verseKey(surah, ayah, endAyah)
-    local s = tonumber(surah) or 1
-    local a = tonumber(ayah) or 1
-    local e = tonumber(endAyah)
-    if e ~= nil and e > a then
-        return string.format("%d:%d-%d", s, a, e)
-    end
-    return string.format("%d:%d", s, a)
+local function clampInputText(text)
+    return Core.clampUtf8(tostring(text or ""), Core.MAX_QUERY_LEN)
 end
 
-local function ensureDataPath(cachedPath, filename)
-    if cachedPath ~= nil then return cachedPath end
-    local dir = noctalia.pluginDataDir()
-    if dir == nil then return nil end
-    return dir .. "/" .. filename
+local function nextMonotonicSeq(prevSeq)
+    local ms = Core.nowMs(noctalia)
+    if ms <= prevSeq then
+        return prevSeq + 1
+    end
+    return ms
 end
 
-local function writeJsonFile(path, tbl)
-    if path == nil then return end
-    local dir = noctalia.pluginDataDir()
-    if dir ~= nil and noctalia.mkdirAll ~= nil then
-        noctalia.mkdirAll(dir)
+local function clearVerseCacheIndex()
+    verseCacheNodes = {}
+    verseCacheHead = nil
+    verseCacheTail = nil
+    verseCacheCount = 0
+end
+
+local function appendVerseNodeToTail(key)
+    local node = { key = key, prev = verseCacheTail, next = nil }
+    if verseCacheTail ~= nil then
+        verseCacheTail.next = node
+    else
+        verseCacheHead = node
     end
-    local encoded = noctalia.json.encode(tbl)
-    if encoded ~= nil then
-        noctalia.writeFile(path, encoded)
+    verseCacheTail = node
+    verseCacheNodes[key] = node
+    verseCacheCount = verseCacheCount + 1
+end
+
+local function moveVerseNodeToHead(node)
+    if node == nil or node == verseCacheHead then
+        return
     end
+    if node.prev ~= nil then
+        node.prev.next = node.next
+    end
+    if node.next ~= nil then
+        node.next.prev = node.prev
+    end
+    if verseCacheTail == node then
+        verseCacheTail = node.prev
+    end
+    node.prev = nil
+    node.next = verseCacheHead
+    if verseCacheHead ~= nil then
+        verseCacheHead.prev = node
+    end
+    verseCacheHead = node
+    if verseCacheTail == nil then
+        verseCacheTail = node
+    end
+end
+
+local function evictOldestVerseIfNeeded()
+    while verseCacheCount > MAX_VERSE_CACHE and verseCacheTail ~= nil do
+        local evicted = verseCacheTail
+        verseCacheTail = evicted.prev
+        if verseCacheTail ~= nil then
+            verseCacheTail.next = nil
+        else
+            verseCacheHead = nil
+        end
+        evicted.prev = nil
+        evicted.next = nil
+        verseCacheNodes[evicted.key] = nil
+        verseCache[evicted.key] = nil
+        verseCacheCount = verseCacheCount - 1
+    end
+end
+
+local function getVerseCacheOrder()
+    local order = {}
+    local cur = verseCacheHead
+    while cur ~= nil do
+        table.insert(order, cur.key)
+        cur = cur.next
+    end
+    return order
 end
 
 local function saveRecentVerses()
-    recentFile = ensureDataPath(recentFile, "search_recent.json")
-    writeJsonFile(recentFile, { recent = Core.exportRecent(recentVerses) })
+    recentFile = Core.ensureDataPath(noctalia, recentFile, "search_recent.json")
+    Core.writeJsonFile(noctalia, recentFile, { recent = Core.exportRecent(recentVerses) })
 end
 
 local function saveVerseCache()
-    verseCacheFile = ensureDataPath(verseCacheFile, "verse_cache.json")
+    verseCacheFile = Core.ensureDataPath(noctalia, verseCacheFile, "verse_cache.json")
     verseCacheDirty = false
-    writeJsonFile(verseCacheFile, { verses = Core.exportVerseCache(verseCache, verseCacheOrder, MAX_VERSE_CACHE) })
+    Core.writeJsonFile(
+        noctalia,
+        verseCacheFile,
+        { verses = Core.exportVerseCache(verseCache, getVerseCacheOrder(), MAX_VERSE_CACHE) }
+    )
 end
 
 local function cacheVerse(v, persist)
-    if v == nil or v.surahNumber == nil or v.number == nil then return end
-    if v.hasTranslation == false or tostring(v.text or "") == "" then return end
-    local key = verseKey(v.surahNumber, v.number, v.endNumber)
+    if v == nil or v.surahNumber == nil or v.number == nil then
+        return
+    end
+    if v.hasTranslation == false or tostring(v.text or "") == "" then
+        return
+    end
+    local key = Core.verseKeyString(v.surahNumber, v.number, v.endNumber)
     verseCache[key] = v
     verseCacheDirty = true
-    for i = #verseCacheOrder, 1, -1 do
-        if verseCacheOrder[i] == key then
-            table.remove(verseCacheOrder, i)
+
+    local node = verseCacheNodes[key]
+    if node ~= nil then
+        moveVerseNodeToHead(node)
+    else
+        node = { key = key, prev = nil, next = verseCacheHead }
+        if verseCacheHead ~= nil then
+            verseCacheHead.prev = node
         end
-    end
-    table.insert(verseCacheOrder, 1, key)
-    while #verseCacheOrder > MAX_VERSE_CACHE do
-        local evicted = table.remove(verseCacheOrder)
-        if evicted ~= nil then
-            verseCache[evicted] = nil
+        verseCacheHead = node
+        if verseCacheTail == nil then
+            verseCacheTail = node
         end
+        verseCacheNodes[key] = node
+        verseCacheCount = verseCacheCount + 1
+        evictOldestVerseIfNeeded()
     end
+
     if persist then
         saveVerseCache()
     end
 end
 
+local function readWidgetSavedVerses()
+    widgetVerseFile = Core.ensureDataPath(noctalia, widgetVerseFile, "verse.json")
+    local decoded = Core.readJsonFile(noctalia, widgetVerseFile)
+    if decoded == nil then
+        return {}
+    end
+    local verses = {}
+    if decoded.verse ~= nil then
+        table.insert(verses, decoded.verse)
+    end
+    if decoded.todayVerse ~= nil then
+        table.insert(verses, decoded.todayVerse)
+    end
+    if type(decoded.history) == "table" and type(decoded.history.items) == "table" then
+        for _, hv in ipairs(decoded.history.items) do
+            table.insert(verses, hv)
+        end
+    end
+    return verses
+end
+
 local function loadRecentVerses()
-    if recentLoaded then return end
-    recentFile = ensureDataPath(recentFile, "search_recent.json")
-    if recentFile == nil then return end
+    if recentLoaded then
+        return
+    end
+    recentFile = Core.ensureDataPath(noctalia, recentFile, "search_recent.json")
+    if recentFile == nil then
+        return
+    end
     recentLoaded = true
-    local raw = noctalia.readFile(recentFile)
-    if raw == nil then return end
-    local decoded = noctalia.json.decode(raw)
+    local decoded = Core.readJsonFile(noctalia, recentFile)
     if decoded ~= nil and decoded.recent ~= nil then
         recentVerses = Core.importRecent(decoded.recent, MAX_RECENT_VERSES)
         for _, rv in ipairs(recentVerses) do
-            cacheVerse(rv, false)
+            local key = Core.verseKeyString(rv.surahNumber, rv.number, rv.endNumber)
+            if verseCache[key] == nil then
+                cacheVerse(rv, false)
+            end
         end
     end
 end
 
 local function loadVerseCache()
-    if verseCacheLoaded then return end
-    verseCacheFile = ensureDataPath(verseCacheFile, "verse_cache.json")
-    if verseCacheFile == nil then return end
+    if verseCacheLoaded then
+        return
+    end
+    verseCacheFile = Core.ensureDataPath(noctalia, verseCacheFile, "verse_cache.json")
+    if verseCacheFile == nil then
+        return
+    end
     verseCacheLoaded = true
-    local raw = noctalia.readFile(verseCacheFile)
-    if raw ~= nil then
-        local decoded = noctalia.json.decode(raw)
-        if decoded ~= nil and decoded.verses ~= nil then
-            verseCache, verseCacheOrder = Core.importVerseCache(decoded.verses, MAX_VERSE_CACHE)
+    local decoded = Core.readJsonFile(noctalia, verseCacheFile)
+    if decoded ~= nil and decoded.verses ~= nil then
+        local importedMap, importedOrder = Core.importVerseCache(decoded.verses, MAX_VERSE_CACHE)
+        verseCache = importedMap
+        clearVerseCacheIndex()
+        for _, key in ipairs(importedOrder) do
+            appendVerseNodeToTail(key)
         end
     end
-    local dir = noctalia.pluginDataDir()
-    if dir ~= nil then
-        local vRaw = noctalia.readFile(dir .. "/verse.json")
-        if vRaw ~= nil then
-            local vDec = noctalia.json.decode(vRaw)
-            if vDec ~= nil then
-                if vDec.verse ~= nil then cacheVerse(vDec.verse, false) end
-                if vDec.todayVerse ~= nil then cacheVerse(vDec.todayVerse, false) end
-                if vDec.history ~= nil and vDec.history.items ~= nil then
-                    for _, hv in ipairs(vDec.history.items) do
-                        cacheVerse(hv, false)
-                    end
-                end
+    for _, hv in ipairs(readWidgetSavedVerses()) do
+        if hv ~= nil and hv.surahNumber ~= nil and hv.number ~= nil then
+            local key = Core.verseKeyString(hv.surahNumber, hv.number, hv.endNumber)
+            if verseCache[key] == nil then
+                cacheVerse(hv, false)
             end
         end
     end
@@ -173,21 +267,8 @@ local function getLocalFallbackVerses(query)
     for _, rv in ipairs(recentVerses) do
         table.insert(pool, rv)
     end
-    local dir = noctalia.pluginDataDir()
-    if dir ~= nil then
-        local raw = noctalia.readFile(dir .. "/verse.json")
-        if raw ~= nil then
-            local decoded = noctalia.json.decode(raw)
-            if decoded ~= nil then
-                if decoded.verse ~= nil then table.insert(pool, decoded.verse) end
-                if decoded.todayVerse ~= nil then table.insert(pool, decoded.todayVerse) end
-                if decoded.history ~= nil and decoded.history.items ~= nil then
-                    for _, hv in ipairs(decoded.history.items) do
-                        table.insert(pool, hv)
-                    end
-                end
-            end
-        end
+    for _, hv in ipairs(readWidgetSavedVerses()) do
+        table.insert(pool, hv)
     end
     return Core.searchLocalVerses(pool, query)
 end
@@ -200,18 +281,21 @@ local function cancelDebounce()
 end
 
 local function scheduleDebounce()
-    debounceDeadlineMs = nowMs() + DEBOUNCE_MS
+    debounceDeadlineMs = Core.nowMs(noctalia) + DEBOUNCE_MS
     if panel.setNeedsFrameTick ~= nil then
         panel.setNeedsFrameTick(true)
     end
 end
 
 local function recordRecentVerse(v)
-    if v == nil or v.surahNumber == nil or v.number == nil then return end
+    if v == nil or v.surahNumber == nil or v.number == nil then
+        return
+    end
     loadRecentVerses()
+    local targetKey = Core.verseKeyString(v.surahNumber, v.number, v.endNumber)
     for i = #recentVerses, 1, -1 do
         local item = recentVerses[i]
-        if item.surahNumber == v.surahNumber and item.number == v.number and item.endNumber == v.endNumber then
+        if Core.verseKeyString(item.surahNumber, item.number, item.endNumber) == targetKey then
             table.remove(recentVerses, i)
         end
     end
@@ -223,9 +307,10 @@ local function recordRecentVerse(v)
 end
 
 local function notifyLoadingState(payloadTbl)
-    if noctalia.state == nil or noctalia.state.set == nil then return end
-    local ms = nowMs()
-    loadingSeq = (ms <= loadingSeq) and (loadingSeq + 1) or ms
+    if noctalia.state == nil or noctalia.state.set == nil then
+        return
+    end
+    loadingSeq = nextMonotonicSeq(loadingSeq)
     payloadTbl.seq = loadingSeq
     local encoded = noctalia.json.encode(payloadTbl)
     if encoded ~= nil then
@@ -234,10 +319,11 @@ local function notifyLoadingState(payloadTbl)
 end
 
 local function publishSelectedVerse(verseObj)
-    if verseObj == nil then return end
+    if verseObj == nil then
+        return
+    end
 
-    local ms = nowMs()
-    selectSeq = (ms <= selectSeq) and (selectSeq + 1) or ms
+    selectSeq = nextMonotonicSeq(selectSeq)
 
     if noctalia.state ~= nil and noctalia.state.set ~= nil then
         local payload = noctalia.json.encode({
@@ -257,7 +343,7 @@ end
 local function tryBuildCachedRange(surah, startAyah, endAyah)
     local items = {}
     for a = startAyah, endAyah do
-        local single = verseCache[verseKey(surah, a)]
+        local single = verseCache[Core.verseKeyString(surah, a)]
         if single == nil or tostring(single.text or "") == "" then
             return nil
         end
@@ -270,10 +356,12 @@ local function ensureVerseFetch(surah, ayah, endAyah, callback)
     loadVerseCache()
     local eNum = tonumber(endAyah)
     local isRange = (eNum ~= nil and eNum > (tonumber(ayah) or 1))
-    local key = verseKey(surah, ayah, eNum)
+    local key = Core.verseKeyString(surah, ayah, eNum)
 
     if verseCache[key] ~= nil then
-        if callback ~= nil then callback(verseCache[key], nil) end
+        if callback ~= nil then
+            callback(verseCache[key], nil)
+        end
         return
     end
 
@@ -281,7 +369,9 @@ local function ensureVerseFetch(surah, ayah, endAyah, callback)
         local assembled = tryBuildCachedRange(tonumber(surah), tonumber(ayah), eNum)
         if assembled ~= nil then
             cacheVerse(assembled, true)
-            if callback ~= nil then callback(assembled, nil) end
+            if callback ~= nil then
+                callback(assembled, nil)
+            end
             return
         end
     end
@@ -335,11 +425,16 @@ local function ensureVerseFetch(surah, ayah, endAyah, callback)
 end
 
 local function prefetchVerse(surah, ayah, endAyah)
-    local key = verseKey(surah, ayah, endAyah)
-    if verseCache[key] ~= nil or inFlightFetches[key] ~= nil then return end
+    local key = Core.verseKeyString(surah, ayah, endAyah)
+    if verseCache[key] ~= nil or inFlightFetches[key] ~= nil then
+        return
+    end
     ensureVerseFetch(surah, ayah, endAyah, function(verseData)
-        if verseData ~= nil and parsedQuery.kind == "verse" and verseKey(parsedQuery.surah, parsedQuery.ayah, parsedQuery.endAyah) == key then
-            render()
+        if verseData ~= nil and parsedQuery.kind == "verse" then
+            local curKey = Core.verseKeyString(parsedQuery.surah, parsedQuery.ayah, parsedQuery.endAyah)
+            if curKey == key then
+                render()
+            end
         end
     end)
 end
@@ -348,11 +443,13 @@ local function prewarmQuickPicks()
     loadVerseCache()
     local started = 0
     for _, q in ipairs(Core.QUICK_PICKS) do
-        local key = verseKey(q.surah, q.ayah)
+        local key = Core.verseKeyString(q.surah, q.ayah)
         if verseCache[key] == nil and inFlightFetches[key] == nil then
             ensureVerseFetch(q.surah, q.ayah, nil, nil)
             started = started + 1
-            if started >= 3 then break end
+            if started >= 3 then
+                break
+            end
         end
     end
 end
@@ -361,7 +458,7 @@ local function selectVerse(surah, ayah, preloadedVerse, endAyah)
     selectError = nil
     loadVerseCache()
 
-    local key = verseKey(surah, ayah, endAyah)
+    local key = Core.verseKeyString(surah, ayah, endAyah)
     local cached = preloadedVerse
     if cached == nil or cached.hasTranslation == false or tostring(cached.text or "") == "" then
         cached = verseCache[key]
@@ -384,7 +481,9 @@ local function selectVerse(surah, ayah, preloadedVerse, endAyah)
     panel.close()
 
     ensureVerseFetch(surah, ayah, endAyah, function(verseData)
-        if activeSelectTarget ~= key then return end
+        if activeSelectTarget ~= key then
+            return
+        end
         activeSelectTarget = nil
         if verseData ~= nil then
             publishSelectedVerse(verseData)
@@ -395,8 +494,10 @@ local function selectVerse(surah, ayah, preloadedVerse, endAyah)
 end
 
 local function runTextSearch(rawText, page)
-    local q = Core.trim(rawText)
-    if q == "" then return end
+    local q = Core.clampQuery(rawText, Core.MAX_QUERY_LEN)
+    if q == "" then
+        return
+    end
 
     cancelDebounce()
     activeRequestId = activeRequestId + 1
@@ -409,7 +510,9 @@ local function runTextSearch(rawText, page)
 
     local encodeFn = noctalia.urlEncode or Core.urlEncode
     Core.searchVersesApi(httpGet, noctalia.json.decode, encodeFn, q, page or 1, SEARCH_PAGE_SIZE, function(data, err)
-        if reqId ~= activeRequestId then return end
+        if reqId ~= activeRequestId then
+            return
+        end
         searching = false
         if data ~= nil then
             for _, v in ipairs(data.results or {}) do
@@ -464,7 +567,9 @@ local function loadChapterPage(surahNum, surahName, ayahCount, page)
     render()
 
     Core.fetchSurahAyahsApi(httpGet, noctalia.json.decode, surahNum, pg, CHAPTER_PAGE_SIZE, function(data, err)
-        if reqId ~= activeRequestId then return end
+        if reqId ~= activeRequestId then
+            return
+        end
         chapterLoading = false
         if data ~= nil then
             for _, v in ipairs(data.results or {}) do
@@ -481,12 +586,13 @@ local function loadChapterPage(surahNum, surahName, ayahCount, page)
 end
 
 local function handleQueryChange(text)
-    queryText = tostring(text or "")
+    queryText = clampInputText(text)
     activeSurah = nil
     chapterData = nil
     chapterError = nil
     selectError = nil
     searchError = nil
+    hoveredCardKey = nil
 
     parsedQuery = Core.parseVerseQuery(queryText)
 
@@ -523,7 +629,9 @@ end
 
 local function handleQuerySubmit(text)
     if text ~= nil then
-        queryText = tostring(text)
+        queryText = clampInputText(text)
+    else
+        queryText = clampInputText(queryText)
     end
     cancelDebounce()
     selectError = nil
@@ -591,8 +699,9 @@ local function makeCard(hoverKey, onClickFn, children, pad)
         props.onClick = onClickFn
     end
     if hoverKey ~= nil then
-        props.onHover = function(hovered)
-            if hovered then
+        -- Render only on actual hover state transitions to avoid re-render loops.
+        props.onHover = function(entering)
+            if entering then
                 if hoveredCardKey ~= hoverKey then
                     hoveredCardKey = hoverKey
                     render()
@@ -638,10 +747,13 @@ local function makeVerseCard(v, keyPrefix)
     }
 
     if preview ~= "" then
-        table.insert(cardChildren, ui.markdown({
-            text = preview,
-            width = CONTENT_WIDTH - 32,
-        }))
+        table.insert(
+            cardChildren,
+            ui.markdown({
+                text = preview,
+                width = CONTENT_WIDTH - 32,
+            })
+        )
     end
 
     return makeCard(hoverKey, function()
@@ -713,72 +825,127 @@ local function makePagerRow(cur, tot, onPrev, onNext)
     })
 end
 
+local function makeRetryRow(message, onRetry)
+    return ui.row({ gap = 8, align = "center" }, {
+        ui.label({
+            text = message,
+            fontSize = 14,
+            color = "on_surface_variant",
+            maxWidth = CONTENT_WIDTH - 100,
+        }),
+        ui.button({
+            text = "Retry",
+            variant = "secondary",
+            controlSize = "md",
+            onClick = onRetry,
+        }),
+    })
+end
+
+local function getFilteredSurahs(trimmed)
+    if trimmed == "" then
+        if allSurahsCatalog == nil then
+            allSurahsCatalog = {}
+            for i = 1, 114 do
+                table.insert(allSurahsCatalog, {
+                    number = i,
+                    name = Core.SURAH_NAMES[i],
+                    ayahCount = Core.SURAH_VERSE_COUNTS[i],
+                })
+            end
+        end
+        return allSurahsCatalog
+    end
+    if lastSurahFilterKey ~= trimmed then
+        lastSurahFilterKey = trimmed
+        lastSurahFilterList = Core.matchSurahs(trimmed, 114)
+    end
+    return lastSurahFilterList
+end
+
 local function buildSurahBrowserBody()
     local items = {}
 
     -- Surah browser bar + quick Ayah jump
-    table.insert(items, ui.row({ gap = 10, align = "center", justify = "space_between" }, {
-        ui.button({
-            glyph = "chevron-left",
-            text = "Back",
-            variant = "ghost",
-            controlSize = "md",
-            onClick = function()
-                activeSurah = nil
-                chapterData = nil
-                chapterError = nil
-                render()
-            end,
-        }),
-        ui.label({
-            text = string.format("%d. %s (%d)", activeSurah.number, activeSurah.name, activeSurah.ayahCount),
-            fontSize = 15,
-            fontWeight = "bold",
-            color = "primary",
-        }),
-        ui.input({
-            key = "ayah_jump_" .. tostring(activeSurah.number),
-            value = "",
-            placeholder = "e.g. 5 or 3-5",
-            fontSize = 14,
-            width = 145,
-            onSubmit = function(val)
-                local raw = Core.trim(val)
-                if raw == "" then return end
-                local parsed = Core.parseVerseQuery(tostring(activeSurah.number) .. ":" .. raw)
-                if parsed.kind == "verse" then
-                    selectVerse(parsed.surah, parsed.ayah, nil, parsed.endAyah)
-                else
-                    selectError = parsed.message or string.format("Enter ayah 1–%d or a range like 3-5.", activeSurah.ayahCount)
+    table.insert(
+        items,
+        ui.row({ gap = 10, align = "center", justify = "space_between" }, {
+            ui.button({
+                glyph = "chevron-left",
+                text = "Back",
+                variant = "ghost",
+                controlSize = "md",
+                onClick = function()
+                    activeSurah = nil
+                    chapterData = nil
+                    chapterError = nil
+                    hoveredCardKey = nil
                     render()
-                end
-            end,
-        }),
-    }))
+                end,
+            }),
+            ui.label({
+                text = string.format("%d. %s (%d)", activeSurah.number, activeSurah.name, activeSurah.ayahCount),
+                fontSize = 15,
+                fontWeight = "bold",
+                color = "primary",
+            }),
+            ui.input({
+                key = "ayah_jump_" .. tostring(activeSurah.number),
+                value = "",
+                placeholder = "e.g. 5 or 3-5",
+                fontSize = 14,
+                width = 145,
+                onSubmit = function(val)
+                    local raw = Core.clampQuery(val, Core.MAX_QUERY_LEN)
+                    if raw == "" then
+                        return
+                    end
+                    local parsed = Core.parseVerseQuery(tostring(activeSurah.number) .. ":" .. raw)
+                    if parsed.kind == "verse" then
+                        selectVerse(parsed.surah, parsed.ayah, nil, parsed.endAyah)
+                    else
+                        local fallbackMsg = string.format(
+                            "Enter ayah 1–%d or a range like 3-5.",
+                            activeSurah.ayahCount
+                        )
+                        selectError = parsed.message or fallbackMsg
+                        render()
+                    end
+                end,
+            }),
+        })
+    )
 
     if selectError ~= nil then
-        table.insert(items, ui.label({ text = selectError, fontSize = 14, color = "primary", maxWidth = CONTENT_WIDTH }))
+        table.insert(
+            items,
+            ui.label({
+                text = selectError,
+                fontSize = 14,
+                color = "primary",
+                maxWidth = CONTENT_WIDTH,
+            })
+        )
     end
 
     if chapterLoading then
-        table.insert(items, ui.column({ flexGrow = 1, justify = "center", align = "center" }, {
-            ui.label({ text = "Loading ayahs…", fontSize = 15, color = "on_surface_variant" }),
-        }))
+        table.insert(
+            items,
+            ui.column({ flexGrow = 1, justify = "center", align = "center" }, {
+                ui.label({ text = "Loading ayahs…", fontSize = 15, color = "on_surface_variant" }),
+            })
+        )
         return items
     end
 
     if chapterError ~= nil then
-        table.insert(items, ui.row({ gap = 8, align = "center" }, {
-            ui.label({ text = chapterError, fontSize = 14, color = "on_surface_variant", maxWidth = CONTENT_WIDTH - 100 }),
-            ui.button({
-                text = "Retry",
-                variant = "secondary",
-                controlSize = "md",
-                onClick = function()
-                    loadChapterPage(activeSurah.number, activeSurah.name, activeSurah.ayahCount, (chapterData and chapterData.currentPage) or 1)
-                end,
-            }),
-        }))
+        table.insert(
+            items,
+            makeRetryRow(chapterError, function()
+                local curPage = (chapterData and chapterData.currentPage) or 1
+                loadChapterPage(activeSurah.number, activeSurah.name, activeSurah.ayahCount, curPage)
+            end)
+        )
         return items
     end
 
@@ -788,23 +955,26 @@ local function buildSurahBrowserBody()
             table.insert(scrollChildren, makeVerseCard(v))
         end
 
-        table.insert(items, ui.scroll({ flexGrow = 1, align = "stretch" }, {
-            ui.column({ gap = 8, align = "stretch" }, scrollChildren),
-        }))
+        table.insert(
+            items,
+            ui.scroll({ flexGrow = 1, align = "stretch" }, {
+                ui.column({ gap = 8, align = "stretch" }, scrollChildren),
+            })
+        )
 
         if chapterData.totalPages > 1 then
             local cur = chapterData.currentPage
             local tot = chapterData.totalPages
-            table.insert(items, makePagerRow(
-                cur,
-                tot,
-                function()
+            table.insert(
+                items,
+                makePagerRow(cur, tot, function()
+                    hoveredCardKey = nil
                     loadChapterPage(activeSurah.number, activeSurah.name, activeSurah.ayahCount, cur - 1)
-                end,
-                function()
+                end, function()
+                    hoveredCardKey = nil
                     loadChapterPage(activeSurah.number, activeSurah.name, activeSurah.ayahCount, cur + 1)
-                end
-            ))
+                end)
+            )
         end
     end
 
@@ -814,31 +984,31 @@ end
 local function buildAllSurahsBody()
     local items = {}
     local trimmed = Core.trim(queryText)
-    local list = {}
-
-    if trimmed == "" then
-        for i = 1, 114 do
-            table.insert(list, {
-                number = i,
-                name = Core.SURAH_NAMES[i],
-                ayahCount = Core.SURAH_VERSE_COUNTS[i],
-            })
-        end
-    else
-        list = Core.matchSurahs(trimmed, 114)
-    end
+    local list = getFilteredSurahs(trimmed)
 
     if #list == 0 then
-        table.insert(items, ui.column({ flexGrow = 1, justify = "center", align = "center" }, {
-            ui.label({ text = "No Surah matched “" .. trimmed .. "”.", fontSize = 15, color = "on_surface_variant" }),
-        }))
+        table.insert(
+            items,
+            ui.column({ flexGrow = 1, justify = "center", align = "center" }, {
+                ui.label({
+                    text = "No Surah matched “" .. trimmed .. "”.",
+                    fontSize = 15,
+                    color = "on_surface_variant",
+                    maxWidth = CONTENT_WIDTH,
+                }),
+            })
+        )
         return items
     end
 
     local total = #list
     local totalPages = math.max(1, math.ceil(total / SURAH_PAGE_SIZE))
-    if surahPage > totalPages then surahPage = totalPages end
-    if surahPage < 1 then surahPage = 1 end
+    if surahPage > totalPages then
+        surahPage = totalPages
+    end
+    if surahPage < 1 then
+        surahPage = 1
+    end
 
     local startIdx = (surahPage - 1) * SURAH_PAGE_SIZE + 1
     local endIdx = math.min(total, startIdx + SURAH_PAGE_SIZE - 1)
@@ -848,53 +1018,48 @@ local function buildAllSurahsBody()
         table.insert(cards, makeSurahCard(list[i]))
     end
 
-    table.insert(items, ui.label({
-        text = string.format("%d %s · Click a Surah to browse ayahs", total, total == 1 and "Surah" or "Surahs"),
-        fontSize = 13,
-        fontWeight = "bold",
-        color = "on_surface_variant",
-    }))
+    table.insert(
+        items,
+        ui.label({
+            text = string.format("%d %s · Click a Surah to browse ayahs", total, total == 1 and "Surah" or "Surahs"),
+            fontSize = 13,
+            fontWeight = "bold",
+            color = "on_surface_variant",
+        })
+    )
 
-    table.insert(items, ui.scroll({ flexGrow = 1, align = "stretch" }, {
-        ui.column({ gap = 8, align = "stretch" }, cards),
-    }))
+    table.insert(
+        items,
+        ui.scroll({ flexGrow = 1, align = "stretch" }, {
+            ui.column({ gap = 8, align = "stretch" }, cards),
+        })
+    )
 
     if totalPages > 1 then
-        table.insert(items, makePagerRow(
-            surahPage,
-            totalPages,
-            function()
+        table.insert(
+            items,
+            makePagerRow(surahPage, totalPages, function()
                 surahPage = surahPage - 1
                 hoveredCardKey = nil
                 render()
-            end,
-            function()
+            end, function()
                 surahPage = surahPage + 1
                 hoveredCardKey = nil
                 render()
-            end
-        ))
+            end)
+        )
     end
 
     return items
 end
 
-local function buildSearchBody()
-    local items = {}
+local function buildEmptySearchItems(items)
+    local scrollChildren = {}
 
-    if selectError ~= nil then
-        table.insert(items, ui.label({ text = selectError, fontSize = 14, color = "primary", maxWidth = CONTENT_WIDTH }))
-    end
-
-    if selecting then
-        table.insert(items, ui.label({ text = "Loading selected verse…", fontSize = 14, color = "primary" }))
-    end
-
-    if parsedQuery.kind == "empty" then
-        local scrollChildren = {}
-
-        if #recentVerses > 0 then
-            table.insert(scrollChildren, ui.row({ justify = "space_between", align = "center" }, {
+    if #recentVerses > 0 then
+        table.insert(
+            scrollChildren,
+            ui.row({ justify = "space_between", align = "center" }, {
                 sectionLabel("Recent"),
                 ui.button({
                     text = "Clear recent",
@@ -908,18 +1073,21 @@ local function buildSearchBody()
                         render()
                     end,
                 }),
-            }))
-            for _, rv in ipairs(recentVerses) do
-                table.insert(scrollChildren, makeVerseCard(rv, "recent_"))
-            end
+            })
+        )
+        for _, rv in ipairs(recentVerses) do
+            table.insert(scrollChildren, makeVerseCard(rv, "recent_"))
         end
+    end
 
-        table.insert(scrollChildren, sectionLabel("Quick Picks"))
+    table.insert(scrollChildren, sectionLabel("Quick Picks"))
 
-        for _, q in ipairs(Core.QUICK_PICKS) do
-            local qKey = "quick_" .. tostring(q.surah) .. ":" .. tostring(q.ayah)
-            local qHovered = (hoveredCardKey == qKey)
-            table.insert(scrollChildren, makeCard(qKey, function()
+    for _, q in ipairs(Core.QUICK_PICKS) do
+        local qKey = "quick_" .. Core.verseKeyString(q.surah, q.ayah)
+        local qHovered = (hoveredCardKey == qKey)
+        table.insert(
+            scrollChildren,
+            makeCard(qKey, function()
                 selectVerse(q.surah, q.ayah, nil)
             end, {
                 ui.row({ justify = "space_between", align = "center" }, {
@@ -933,26 +1101,96 @@ local function buildSearchBody()
                         color = qHovered and "primary" or "on_surface_variant",
                     }),
                 }),
-            }, 13))
-        end
+            }, 13)
+        )
+    end
 
-        table.insert(items, ui.scroll({ flexGrow = 1, align = "stretch" }, {
+    table.insert(
+        items,
+        ui.scroll({ flexGrow = 1, align = "stretch" }, {
             ui.column({ gap = 8, align = "stretch" }, scrollChildren),
-        }))
+        })
+    )
 
-        table.insert(items, ui.label({
+    table.insert(
+        items,
+        ui.label({
             text = "Examples: 73:19 · fatiha 3-5 · Baqarah 255 · Al-Mulk · patience",
             fontSize = 13,
             color = "on_surface_variant",
             maxWidth = CONTENT_WIDTH,
-        }))
-        return items
+        })
+    )
+    return items
+end
+
+local function buildDirectJumpCard()
+    local refStr = Core.verseKeyString(parsedQuery.surah, parsedQuery.ayah, parsedQuery.endAyah)
+    local jumpLabel = string.format("Go to Surah %s %s", parsedQuery.surahName, refStr)
+    if parsedQuery.aliasLabel ~= nil then
+        jumpLabel = jumpLabel .. " (" .. parsedQuery.aliasLabel .. ")"
+    end
+    local cachedJump = verseCache[refStr]
+    if cachedJump == nil and parsedQuery.endAyah ~= nil then
+        cachedJump = tryBuildCachedRange(parsedQuery.surah, parsedQuery.ayah, parsedQuery.endAyah)
+    end
+    local subLabel = "Press Enter or click to open on the widget"
+    if cachedJump ~= nil and cachedJump.text ~= "" then
+        subLabel = Core.truncateMarkdownPreview(cachedJump.text, 120)
+    end
+    return makeCard("direct_jump", function()
+        selectVerse(parsedQuery.surah, parsedQuery.ayah, cachedJump, parsedQuery.endAyah)
+    end, {
+        ui.row({ justify = "space_between", align = "center" }, {
+            ui.column({ gap = 3 }, {
+                ui.label({ text = jumpLabel, fontSize = 16, fontWeight = "bold", color = "primary" }),
+                ui.label({
+                    text = subLabel,
+                    fontSize = 13,
+                    color = cachedJump ~= nil and "on_surface" or "on_surface_variant",
+                    maxWidth = CONTENT_WIDTH - 48,
+                }),
+            }),
+            ui.glyph({ name = "chevron-right", size = 18, color = "primary" }),
+        }),
+    }, 14)
+end
+
+local function buildSearchBody()
+    local items = {}
+
+    if selectError ~= nil then
+        table.insert(
+            items,
+            ui.label({
+                text = selectError,
+                fontSize = 14,
+                color = "primary",
+                maxWidth = CONTENT_WIDTH,
+            })
+        )
+    end
+
+    if selecting then
+        table.insert(items, ui.label({ text = "Loading selected verse…", fontSize = 14, color = "primary" }))
+    end
+
+    if parsedQuery.kind == "empty" then
+        return buildEmptySearchItems(items)
     end
 
     if parsedQuery.kind == "error" then
-        table.insert(items, makeCard(nil, nil, {
-            ui.label({ text = parsedQuery.message, fontSize = 15, color = "primary", maxWidth = CONTENT_WIDTH - 28 }),
-        }, 14))
+        table.insert(
+            items,
+            makeCard(nil, nil, {
+                ui.label({
+                    text = parsedQuery.message,
+                    fontSize = 15,
+                    color = "primary",
+                    maxWidth = CONTENT_WIDTH - 28,
+                }),
+            }, 14)
+        )
         return items
     end
 
@@ -960,87 +1198,69 @@ local function buildSearchBody()
 
     -- Direct Verse Jump Card
     if parsedQuery.kind == "verse" then
-        local refStr = parsedQuery.endAyah ~= nil
-            and string.format("%d:%d-%d", parsedQuery.surah, parsedQuery.ayah, parsedQuery.endAyah)
-            or string.format("%d:%d", parsedQuery.surah, parsedQuery.ayah)
-        local jumpLabel = string.format("Go to Surah %s %s", parsedQuery.surahName, refStr)
-        if parsedQuery.aliasLabel ~= nil then
-            jumpLabel = jumpLabel .. " (" .. parsedQuery.aliasLabel .. ")"
-        end
-        local cachedJump = verseCache[verseKey(parsedQuery.surah, parsedQuery.ayah, parsedQuery.endAyah)]
-        if cachedJump == nil and parsedQuery.endAyah ~= nil then
-            cachedJump = tryBuildCachedRange(parsedQuery.surah, parsedQuery.ayah, parsedQuery.endAyah)
-        end
-        local subLabel = (cachedJump ~= nil and cachedJump.text ~= "")
-            and Core.truncateMarkdownPreview(cachedJump.text, 120)
-            or "Press Enter or click to open on the widget"
-        table.insert(scrollChildren, makeCard("direct_jump", function()
-            selectVerse(parsedQuery.surah, parsedQuery.ayah, cachedJump, parsedQuery.endAyah)
-        end, {
-            ui.row({ justify = "space_between", align = "center" }, {
-                ui.column({ gap = 3 }, {
-                    ui.label({ text = jumpLabel, fontSize = 16, fontWeight = "bold", color = "primary" }),
-                    ui.label({ text = subLabel, fontSize = 13, color = cachedJump ~= nil and "on_surface" or "on_surface_variant", maxWidth = CONTENT_WIDTH - 48 }),
-                }),
-                ui.glyph({ name = "chevron-right", size = 18, color = "primary" }),
-            }),
-        }, 14))
+        table.insert(scrollChildren, buildDirectJumpCard())
     end
 
     -- Matching Surahs
     if parsedQuery.surahs ~= nil and #parsedQuery.surahs > 0 then
-        table.insert(scrollChildren, ui.label({
-            text = "Matching Surahs",
-            fontSize = 13,
-            fontWeight = "bold",
-            color = "on_surface_variant",
-        }))
+        table.insert(scrollChildren, sectionLabel("Matching Surahs"))
         for _, s in ipairs(parsedQuery.surahs) do
             table.insert(scrollChildren, makeSurahCard(s))
         end
         if parsedQuery.kind == "surah" and searchData == nil and not searching then
-            table.insert(scrollChildren, ui.button({
-                glyph = "search",
-                text = "Search verse text for “" .. Core.trim(queryText) .. "”",
-                variant = "ghost",
-                controlSize = "md",
-                onClick = function()
-                    runTextSearch(queryText, 1)
-                end,
-            }))
+            table.insert(
+                scrollChildren,
+                ui.button({
+                    glyph = "search",
+                    text = "Search verse text for “" .. Core.trim(queryText) .. "”",
+                    variant = "ghost",
+                    controlSize = "md",
+                    onClick = function()
+                        runTextSearch(queryText, 1)
+                    end,
+                })
+            )
         end
     end
 
     -- Full-Text Search Results
     if searching then
-        table.insert(scrollChildren, ui.label({
-            text = "Searching Quran…",
-            fontSize = 14,
-            color = "primary",
-        }))
+        table.insert(
+            scrollChildren,
+            ui.label({
+                text = "Searching Quran…",
+                fontSize = 14,
+                color = "primary",
+            })
+        )
     elseif searchError ~= nil then
-        table.insert(scrollChildren, ui.row({ gap = 8, align = "center" }, {
-            ui.label({ text = searchError, fontSize = 14, color = "on_surface_variant" }),
-            ui.button({
-                text = "Retry",
-                variant = "secondary",
-                controlSize = "md",
-                onClick = function()
-                    runTextSearch(queryText, 1)
-                end,
-            }),
-        }))
+        table.insert(
+            scrollChildren,
+            makeRetryRow(searchError, function()
+                runTextSearch(queryText, 1)
+            end)
+        )
     elseif searchData ~= nil then
         if #searchData.results == 0 then
-            table.insert(scrollChildren, ui.label({
-                text = "No verses matched “" .. tostring(searchData.query) .. "”.",
-                fontSize = 14,
-                color = "on_surface_variant",
-            }))
+            table.insert(
+                scrollChildren,
+                ui.label({
+                    text = "No verses matched “" .. tostring(searchData.query) .. "”.",
+                    fontSize = 14,
+                    color = "on_surface_variant",
+                    maxWidth = CONTENT_WIDTH,
+                })
+            )
         else
-            local countText = string.format("%d results · Page %d of %d", searchData.totalResults, searchData.currentPage, searchData.totalPages)
+            local countText = string.format(
+                "%d results · Page %d of %d",
+                searchData.totalResults,
+                searchData.currentPage,
+                searchData.totalPages
+            )
             if searchData.isOffline then
-                countText = string.format("%d offline cached %s", searchData.totalResults, searchData.totalResults == 1 and "match" or "matches")
+                local noun = searchData.totalResults == 1 and "match" or "matches"
+                countText = string.format("%d offline cached %s", searchData.totalResults, noun)
             end
             table.insert(scrollChildren, sectionLabel(countText))
             for _, v in ipairs(searchData.results) do
@@ -1048,57 +1268,60 @@ local function buildSearchBody()
             end
         end
     elseif parsedQuery.kind == "text" then
-        table.insert(scrollChildren, ui.label({
-            text = #Core.trim(queryText) < 3 and "Type at least 3 characters or press Enter to search." or "Press Enter to search.",
-            fontSize = 14,
-            color = "on_surface_variant",
-        }))
+        local hint = #Core.trim(queryText) < 3
+                and "Type at least 3 characters or press Enter to search."
+            or "Press Enter to search."
+        table.insert(
+            scrollChildren,
+            ui.label({
+                text = hint,
+                fontSize = 14,
+                color = "on_surface_variant",
+            })
+        )
     end
 
-    table.insert(items, ui.scroll({ flexGrow = 1, align = "stretch" }, {
-        ui.column({ gap = 10, align = "stretch" }, scrollChildren),
-    }))
+    table.insert(
+        items,
+        ui.scroll({ flexGrow = 1, align = "stretch" }, {
+            ui.column({ gap = 10, align = "stretch" }, scrollChildren),
+        })
+    )
 
     if searchData ~= nil and searchData.totalPages > 1 and not searching then
         local cur = searchData.currentPage
         local tot = searchData.totalPages
-        table.insert(items, makePagerRow(
-            cur,
-            tot,
-            function()
+        table.insert(
+            items,
+            makePagerRow(cur, tot, function()
+                hoveredCardKey = nil
                 runTextSearch(searchData.query, cur - 1)
-            end,
-            function()
+            end, function()
+                hoveredCardKey = nil
                 runTextSearch(searchData.query, cur + 1)
-            end
-        ))
+            end)
+        )
     elseif searchData ~= nil and #searchData.results > 0 and not searching then
-        table.insert(items, ui.label({
-            text = "Click any result to open it on the widget · Esc to close",
-            fontSize = 13,
-            color = "on_surface_variant",
-        }))
+        table.insert(
+            items,
+            ui.label({
+                text = "Click any result to open it on the widget · Esc to close",
+                fontSize = 13,
+                color = "on_surface_variant",
+            })
+        )
     end
 
     return items
 end
 
-render = function()
-    local bodyItems
-    if activeSurah ~= nil then
-        bodyItems = buildSurahBrowserBody()
-    elseif viewMode == "surahs" then
-        bodyItems = buildAllSurahsBody()
-    else
-        bodyItems = buildSearchBody()
-    end
-
+local function renderSearchHeader()
     local barChildren = {
         ui.input({
             key = "quran_search_input_" .. tostring(openGeneration),
             value = queryText,
             placeholder = viewMode == "surahs"
-                and "Filter Surahs by name or number…"
+                    and "Filter Surahs by name or number…"
                 or "73:19, fatiha 3-5, Baqarah 255, or keywords…",
             fontSize = 15,
             focus = true,
@@ -1108,28 +1331,34 @@ render = function()
         }),
     }
     if queryText ~= "" then
-        table.insert(barChildren, ui.button({
-            key = "search_clear_btn",
-            glyph = "x",
-            text = "Clear",
-            variant = "ghost",
-            controlSize = "md",
-            tooltip = "Clear search",
-            onClick = clearSearch,
-        }))
+        table.insert(
+            barChildren,
+            ui.button({
+                key = "search_clear_btn",
+                glyph = "x",
+                text = "Clear",
+                variant = "ghost",
+                controlSize = "md",
+                tooltip = "Clear search",
+                onClick = clearSearch,
+            })
+        )
     end
-    table.insert(barChildren, ui.button({
-        key = "search_submit_btn",
-        glyph = "search",
-        text = "Search",
-        variant = "primary",
-        controlSize = "md",
-        onClick = function()
-            handleQuerySubmit(queryText)
-        end,
-    }))
+    table.insert(
+        barChildren,
+        ui.button({
+            key = "search_submit_btn",
+            glyph = "search",
+            text = "Search",
+            variant = "primary",
+            controlSize = "md",
+            onClick = function()
+                handleQuerySubmit(queryText)
+            end,
+        })
+    )
 
-    local children = {
+    return {
         -- Header with mode switcher
         ui.row({ justify = "space_between", align = "center" }, {
             ui.row({ gap = 10, align = "center" }, {
@@ -1179,28 +1408,36 @@ render = function()
 
         ui.separator({ thickness = 1, color = "outline", spacing = 2 }),
     }
+end
+
+render = function()
+    local bodyItems
+    if activeSurah ~= nil then
+        bodyItems = buildSurahBrowserBody()
+    elseif viewMode == "surahs" then
+        bodyItems = buildAllSurahsBody()
+    else
+        bodyItems = buildSearchBody()
+    end
+
+    local children = renderSearchHeader()
 
     for _, item in ipairs(bodyItems) do
         table.insert(children, item)
     end
 
-    panel.render(
-        ui.column(
-            {
-                flexGrow = 1,
-                gap = 10,
-                justify = "start",
-                align = "stretch",
-            },
-            children
-        )
-    )
+    panel.render(ui.column({
+        flexGrow = 1,
+        gap = 10,
+        justify = "start",
+        align = "stretch",
+    }, children))
 end
 
 function onOpen()
     openGeneration = openGeneration + 1
-    loadRecentVerses()
     loadVerseCache()
+    loadRecentVerses()
     selectError = nil
     hoveredCardKey = nil
     selecting = false
@@ -1221,7 +1458,7 @@ function onFrameTick()
         cancelDebounce()
         return
     end
-    if nowMs() >= debounceDeadlineMs then
+    if Core.nowMs(noctalia) >= debounceDeadlineMs then
         cancelDebounce()
         if viewMode == "search" and parsedQuery.kind == "text" and #Core.trim(queryText) >= 3 then
             runTextSearch(queryText, 1)
