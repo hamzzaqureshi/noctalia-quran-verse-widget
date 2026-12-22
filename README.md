@@ -23,7 +23,7 @@ The widget stays inside a fixed 420x260 px card. It updates at midnight, saves v
 ## Key Features
 
 - **Hilali-Khan Translation**: Fetches verses from the Quran.com API (resource ID 203) and falls back to QuranEnc.
-- **Calendar Verse Sequence**: Maps each day of the year to one ayah across all 6,236 verses.
+- **Varied Daily Schedule**: Maps each day deterministically across all 6,236 verses so consecutive days visit different Surahs.
 - **History Navigation**: Steps back and forward through up to 50 viewed verses and persists history across restarts.
 - **Random Verse Prefetch**: Keeps two random verses ready in memory for instant refresh clicks.
 - **Quran Search Panel**: Searches by `Surah:Ayah`, ayah ranges (`fatiha 3-5`), fuzzy Surah names, 114-Surah lists, or keywords.

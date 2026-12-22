@@ -10,6 +10,7 @@ M.QURAN_SEARCH_API = "https://api.quran.com/api/v4/search"
 M.QURANENC_API = "https://quranenc.com/api/v1/translation/aya/english_hilali_khan"
 M.USER_AGENT = "Mozilla/5.0 (X11; Linux x86_64) Noctalia-Quran-Verse-Widget/1.0"
 M.TOTAL_QURAN_VERSES = 6236
+M.DAILY_VERSE_STRIDE = 2417
 M.MAX_VERSE_RANGE = 20
 
 -- 114 Surah transliterations
@@ -274,7 +275,8 @@ M.QUICK_PICKS = {
     { surah = 112, ayah = 1, title = "Al-Ikhlas 112:1", subtitle = "Sincerity" },
 }
 
--- Map a "YYYY-DDD" date key deterministically to a (surah, ayah) pair across all 6,236 verses.
+-- Map a "YYYY-DDD" date key deterministically to a varied (surah, ayah) pair across all 6,236 verses.
+-- Because 2417 is coprime to 6236 (4 * 1559) and > 286, all 6,236 verses cycle without repeats or same-Surah streaks.
 function M.verseForDate(key)
     local s = tostring(key or "")
     local yearStr, ydayStr = s:match("^(%d+)%-(%d+)")
@@ -286,7 +288,8 @@ function M.verseForDate(key)
     end
     local leaps = math.floor((year - 1) / 4) - math.floor((year - 1) / 100) + math.floor((year - 1) / 400)
     local dayNum = (year - 1) * 365 + leaps + yday
-    local remaining = ((dayNum - 1) % M.TOTAL_QURAN_VERSES) + 1
+    local linear = (dayNum - 1) % M.TOTAL_QURAN_VERSES
+    local remaining = ((linear * M.DAILY_VERSE_STRIDE) % M.TOTAL_QURAN_VERSES) + 1
 
     for surah = 1, 114 do
         local count = M.SURAH_VERSE_COUNTS[surah]

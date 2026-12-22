@@ -156,9 +156,31 @@ local function loadCachedVerse()
 
     cachedDay = decoded.day
     if cachedDay == todayKey() then
-        todayVerse = (type(decoded.todayVerse) == "table" and decoded.todayVerse) or decoded.verse
-        verse = (history.index > 0 and history.items[history.index]) or decoded.verse
-        isRandomMode = not isCurrentVerseToday()
+        local expSurah, expAyah = Core.verseForDate(cachedDay)
+        local cachedToday = (type(decoded.todayVerse) == "table" and decoded.todayVerse) or decoded.verse
+        if cachedToday ~= nil and cachedToday.surahNumber == expSurah and cachedToday.number == expAyah then
+            todayVerse = cachedToday
+            verse = (history.index > 0 and history.items[history.index]) or cachedToday
+            isRandomMode = not isCurrentVerseToday()
+        else
+            cachedDay = nil
+            todayVerse = nil
+            local active = (history.index > 0 and history.items[history.index]) or decoded.verse
+            local wasShowingStaleToday = (
+                active ~= nil
+                and cachedToday ~= nil
+                and active.surahNumber == cachedToday.surahNumber
+                and active.number == cachedToday.number
+                and active.endNumber == cachedToday.endNumber
+            )
+            if wasShowingStaleToday then
+                verse = nil
+                isRandomMode = false
+            else
+                verse = active
+                isRandomMode = (verse ~= nil)
+            end
+        end
     else
         verse = decoded.verse
         if history.index == 0 then

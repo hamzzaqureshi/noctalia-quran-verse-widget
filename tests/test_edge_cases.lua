@@ -1529,4 +1529,31 @@ do
 end
 print("  Pass: Midnight rollover, HTTP watchdog, clipboard notice, and panel cache/tab guards pass")
 
+print("Test 30: Varied daily verse permutation (full bijection, no consecutive same-Surah streaks)")
+do
+    local seen = {}
+    local prevSurah = nil
+    local count = 0
+    -- Verify 6,236 consecutive days cover all 6,236 verses without repeats or consecutive same-Surah streaks
+    for dayOffset = 1, Core.TOTAL_QURAN_VERSES do
+        local key = string.format("2026-%03d", dayOffset)
+        local s, a = Core.verseForDate(key)
+        assert(s >= 1 and s <= 114 and a >= 1 and a <= Core.SURAH_VERSE_COUNTS[s])
+        local vk = Core.verseKeyString(s, a)
+        assert(seen[vk] == nil, "Duplicate verse in 6236-day cycle at offset " .. tostring(dayOffset) .. ": " .. vk)
+        seen[vk] = true
+        if prevSurah ~= nil then
+            assert(s ~= prevSurah, "Consecutive days landed on same Surah " .. tostring(s) .. " at day " .. dayOffset)
+        end
+        prevSurah = s
+        count = count + 1
+    end
+    assert(count == Core.TOTAL_QURAN_VERSES)
+
+    local d1s, d1a = Core.verseForDate("2026-340")
+    local d2s, d2a = Core.verseForDate("2026-340")
+    assert(d1s == d2s and d1a == d2a and d1s ~= 39, "2026-340 must deterministically vary away from Az-Zumar")
+end
+print("  Pass: Daily verse permutation covers 6,236 unique verses with zero consecutive Surah repeats")
+
 print("All edge case unit tests PASSED")
